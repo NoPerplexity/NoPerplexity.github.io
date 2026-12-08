@@ -123,27 +123,68 @@ $$
 
 ### 4.2 Read：Grouped RMSNorm + 低秩门控融合
 
-**1）Grouped RMSNorm**：对 4 条流**分别**计算 RMSNorm（而非把 8192 维拼成一组归一化），得到 $N \in \mathbb{R}^{4 \times 2048}$：
+Read 阶段解决的核心问题是：**对于每一个隐藏维度，4 条残差流各自应该向当前子层贡献多少信息？** 整个过程由三步组成。
+
+#### 1）Grouped RMSNorm（分流独立归一化）
+
+与传统 RMSNorm 不同，Qwen4 不是把 4 条流展平成一个 8192 维向量后做全局归一化，而是对 4 条流**分别**计算 RMSNorm：
 
 $$
 N_i = \frac{X_i}{\sqrt{\frac{1}{d}\sum_{j=1}^{d} X_{i,j}^2 + \epsilon}} \odot (1 + \gamma_i), \qquad i \in \{1, 2, 3, 4\}
 $$
 
-**2）低秩动态门控（$8192 \to 256 \to 8192$）**：将展平后的 $N$ 先经 $W_{\text{down}} \in \mathbb{R}^{256 \times 8192}$ 降维到瓶颈维度 256，再经缩放 SiLU 与 $W_{\text{up}} \in \mathbb{R}^{8192 \times 256}$ 升维并取 Sigmoid，重排回 $4 \times 2048$ 的逐维门控权重：
+其中 $d = 2048$，$\gamma_i \in \mathbb{R}^{2048}$ 是第 $i$ 条流独立的可学习缩放参数，最终得到归一化后的四流状态 $N \in \mathbb{R}^{4 \times 2048}$。
 
-$$
-Z = W_{\text{down}} N, \qquad Z' = \operatorname{SiLU}\!\left(\frac{Z}{4}\right), \qquad A = \operatorname{reshape}_{4 \times 2048}\!\Big(\sigma(W_{\text{up}} Z')\Big) \in \mathbb{R}^{4 \times 2048}
-$$
+分流独立归一化的意义在于保持四条残差流的尺度解耦——避免某一条范数偏大的流在归一化时把其余三条流的相对幅值压扁。
+
+#### 2）低秩动态门控网络（$8192 \to 256 \to 8192$）
+
+要为 $4 \times 2048 = 8192$ 个位置逐维生成门控权重，如果直接用一层全连接 $8192 \to 8192$，单个子模块就要 $8192 \times 8192 \approx 67\text{M}$ 参数，全网 80 个子模块加起来会超过 5.3B 参数。
+
+Qwen4 因此引入了一个瓶颈维度 $r = 256$ 的低秩映射，把单层门控参数压缩到 $2 \times (8192 \times 256) \approx 4.2\text{M}$（缩减约 16 倍），同时仍允许门控基于全部 4 条流的联合状态做决策。将 $N$ 展平为 $\operatorname{vec}(N) \in \mathbb{R}^{8192}$ 后，计算分四步：
+
+1. **降维投影**（$W_{\text{down}} \in \mathbb{R}^{256 \times 8192}$，$8192 \to 256$）：
+   $$
+   Z = W_{\text{down}}\,\operatorname{vec}(N) \in \mathbb{R}^{256}
+   $$
+2. **缩放与非线性激活**（除以分支数 $C = 4$ 稳定四流拼接后的幅值尺度）：
+   $$
+   Z' = \operatorname{SiLU}\!\left(\frac{Z}{4}\right) \in \mathbb{R}^{256}
+   $$
+3. **升维映射**（$W_{\text{up}} \in \mathbb{R}^{8192 \times 256}$，$256 \to 8192$）：
+   $$
+   G = W_{\text{up}} Z' \in \mathbb{R}^{8192}
+   $$
+4. **Sigmoid 门控与重排**（得到 4 条流各自的逐维权重）：
+   $$
+   A = \operatorname{reshape}_{4 \times 2048}\!\big(\sigma(G)\big) \in (0, 1)^{4 \times 2048}
+   $$
 
 ```text
-Grouped RMSNorm(X) [8192] ──► W_down [8192→256] ──► SiLU(Z/4) ──► W_up [256→8192] ──► σ & Reshape ──► A [4×2048]
+4 条流经 Grouped RMSNorm（4 × 2048 → 展平 8192）
+    │
+    ▼
+Down Projection：W_down（8192 → 256）
+    │
+    ▼
+SiLU(Z / 4)
+    │
+    ▼
+Up Projection：W_up（256 → 8192）
+    │
+    ▼
+Sigmoid + Reshape ──► 逐维门控权重 A ∈ (0, 1)^(4 × 2048)
 ```
 
-**3）门控加权平均**：将门控权重 $A$ 与归一化四流 $N$ 逐元素相乘并求平均，得到标准 2048 维子层输入：
+#### 3）逐维门控加权融合
+
+拿到归一化状态 $N \in \mathbb{R}^{4 \times 2048}$ 与逐维门控 $A \in \mathbb{R}^{4 \times 2048}$ 后，对每条流逐元素相乘，再沿分支维度求平均，压回标准子层宽度 2048：
 
 $$
 H_{\text{in}} = \frac{1}{4}\sum_{i=1}^{4} A_i \odot N_i \in \mathbb{R}^{2048}
 $$
+
+这里的关键在于门控是 **element-wise（逐维细粒度）** 的：同一个 Token 在不同隐藏维度上可以从不同残差流按不同比例读取信息，既保留了多流信息选择的灵活性，又确保送入 Attention / MoE 的仍然是单个 2048 维输入。
 
 ### 4.3 Compute 与 Write：单次计算、独立注入系数写回
 
