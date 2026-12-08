@@ -65,31 +65,52 @@ $$
 
 ### 2.3 Multi-Head Hashing 与多阶拼接
 
-对当前位置 $t$ 与阶数 $n \in \{2, \dots, N\}$，取规范化后的 Suffix N-gram：
+对于当前位置 $t$ 和每个阶数 $n \in \{2, \dots, N\}$，先取出规范化后的 Suffix N-gram：
 
 $$
 g_{t,n} = (x'_{t-n+1}, \dots, x'_t)
 $$
 
-每一阶配备 $K$ 个相互独立的确定性哈希头（Hash Head）。第 $k$ 个头先计算桶索引，再从对应子表取出低维 Embedding：
+每一阶配备 $K$ 个相互独立的确定性哈希头（Hash Head）。第 $k$ 个头计算桶索引并查对应子表：
 
 $$
 z_{t,n,k} = \varphi_{n,k}(g_{t,n}), \qquad e_{t,n,k} = E_{n,k}[z_{t,n,k}]
 $$
 
-其中 $\varphi_{n,k}$ 是确定性哈希函数（只负责寻址，本身不含记忆），$E_{n,k}$ 是端到端训练的 Embedding 子表。不同 N-gram 映射到同一行会产生 Hash Collision，多头独立哈希把多个无关组合在全部 $K$ 张子表**同时**碰撞的概率压到极低。
-
-所有检索到的子向量沿特征维度做**拼接（Concatenation）**，而**不是逐元素相加**：
+最后把所有阶数、所有哈希头查出的子向量沿特征维**拼接（Concatenation）**成完整的静态记忆向量 $e_t$（而不是逐元素相加）：
 
 $$
 e_t = \mathop{\Vert}_{n=2}^{N} \mathop{\Vert}_{k=1}^{K} e_{t,n,k}
 $$
 
-注意检索阶数从 $n = 2$ 开始（1-gram 已由主词表 Token Embedding 覆盖）。以论文中的 **Engram-27B** 配置为例：
+**用 Engram-27B 的真实配置走一遍具体例子**（$N = 3$、每阶 $K = 8$ 个 Hash Head、拼接后总维度 $1280$，即每个头查出 $1280 / 16 = 80$ 维子向量）：
 
-- 最大阶数 $N = 3$（使用 2-gram 与 3-gram 两阶）；
-- 每阶 Hash Head 数 $K = 8$；
-- 每个 Token 位置共查 $2 \times 8 = 16$ 条 Embedding 行，拼接后记忆总维度为 $1280$。
+假设规范化后的输入片段是 `[..., I, love, machine, learning]`，当前处理到位置 $t$（`learning`）：
+
+1. **构造 Suffix N-gram**（从 $n=2$ 起步，1-gram 已由主词表 Token Embedding 覆盖）：
+   - 2-gram：$g_{t,2} = (\text{machine},\; \text{learning})$
+   - 3-gram：$g_{t,3} = (\text{love},\; \text{machine},\; \text{learning})$
+2. **多头哈希查表（共 $2 \times 8 = 16$ 次 Lookup）**：
+   - 把 `("machine", "learning")` 同时送进 8 个不同的哈希函数 $\varphi_{2,1} \sim \varphi_{2,8}$，分别去查 8 张独立的子表 $E_{2,1} \sim E_{2,8}$，得到 8 段 80 维子向量 $e_{t,2,1} \sim e_{t,2,8}$；
+   - 把 `("love", "machine", "learning")` 同样送进另一组 8 个哈希函数 $\varphi_{3,1} \sim \varphi_{3,8}$，查子表 $E_{3,1} \sim E_{3,8}$，再得到 8 段 80 维子向量 $e_{t,3,1} \sim e_{t,3,8}$。
+3. **沿特征维拼接为 1280 维**：
+
+```text
+2-gram ("machine", "learning")
+  ├── φ_(2,1) → E_(2,1)[z] → 80 维 ──┐
+  ├── ...                            ├── 8 × 80 = 640 维 ──┐
+  └── φ_(2,8) → E_(2,8)[z] → 80 维 ──┘                     │
+                                                           ├──► Concat ──► e_t ∈ R^1280
+3-gram ("love", "machine", "learning")                     │
+  ├── φ_(3,1) → E_(3,1)[z] → 80 维 ──┐                     │
+  ├── ...                            ├── 8 × 80 = 640 维 ──┘
+  └── φ_(3,8) → E_(3,8)[z] → 80 维 ──┘
+```
+
+这个例子同时解释了两个设计细节：
+
+- **为什么需要多 Head 缓解冲突**：哈希函数只负责寻址，不同词组难免撞到同一行（Hash Collision）。哪怕 `("machine", "learning")` 与某个无关短语在子表 $E_{2,1}$ 里碰巧撞车，它们在另外 7 张独立哈希表 $E_{2,2} \sim E_{2,8}$ 里**同时**撞车的概率几乎为零，其余 7 段子向量仍然能把二者清晰区分开。
+- **为什么是拼接（Concat）而不是相加（Add）**：直接相加会把 2-gram、3-gram 以及撞车产生的噪声混叠到同一组维度里；拼接则保留了每一阶、每一个哈希头的独立子空间，后续再由线性投影 $W_K, W_V$ 自主学习各路特征的组合权重。
 
 ---
 
