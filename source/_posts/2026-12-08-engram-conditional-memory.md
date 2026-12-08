@@ -43,7 +43,15 @@ Engram 并不替代 Attention 或 MoE，而是把适合 $O(1)$ 查表的静态�
 
 ### 2.1 Suffix N-gram 与组合空间上界
 
-在序列位置 $t$，Engram 只使用当前 Token 及其历史前缀构造因果 **Suffix N-gram**（绝不读取未来 Token）。若词表大小为 $V$，长度为 $N$ 的有序组合空间上界为 $V^N$。以 $V = 10^5$ 为例：
+在序列位置 $t$，Engram 只使用当前 Token 及其历史前缀构造因果 **Suffix N-gram**（以当前位置结尾，绝不读取未来 Token）。例如序列切分为 `I / love / machine / learning`，在当前位置 `learning` 处构造出的 Suffix N-gram 为：
+
+| 阶数 | 以当前位置结尾的 Suffix N-gram |
+| --- | --- |
+| 2-gram | `machine learning` |
+| 3-gram | `love machine learning` |
+| 4-gram | `I love machine learning` |
+
+若词表大小为 $V$，长度为 $N$ 的有序组合空间上界为 $V^N$。以 $V = 10^5$ 为例：
 
 | 阶数 | 理论组合上界 $V^N$ |
 | --- | ---: |
@@ -55,7 +63,7 @@ Engram 并不替代 Attention 或 MoE，而是把适合 $O(1)$ 查表的静态�
 
 ### 2.2 Tokenizer Compression
 
-原始词表中往往存在大量语义等价的表面变体（大小写、空格前缀、Unicode 兼容字符等）。Engram 先通过确定性映射函数 $\mathcal{P}$ 将原始 Token ID 规范化为压缩 ID（论文采用 NFKC 规范化与大小写折叠等规则）：
+原始词表中往往存在大量语义等价的表面变体（例如 `"Apple"`、`"apple"`、带前导空格的 `" apple"` 或全角 `"ａｐｐｌｅ"` 在原始 Tokenizer 里可能对应不同 Token ID）。Engram 先通过确定性映射函数 $\mathcal{P}$ 将原始 Token ID 规范化为压缩 ID（论文采用 NFKC 规范化与大小写折叠等规则）：
 
 $$
 x'_t = \mathcal{P}(x_t)
@@ -132,7 +140,7 @@ $$
 \tilde{v}_t = \alpha_t v_t
 $$
 
-当静态记忆与当前上下文语义一致时，$\alpha_t$ 趋近 $1$ 以保留记忆；遇到语境冲突或哈希碰撞噪声时，$\alpha_t$ 自动抑制这部分记忆。它不需要对历史序列做完整 Attention，只需一次单点归一化内积即可完成动态过滤。
+举个直观例子：假设某个 N-gram 记忆了与「苹果公司」强相关的静态特征，当上下文 $h_t$ 正在讨论「发布新款芯片」时，$h_t$ 与 $k_t$ 的归一化内积较高，$\alpha_t$ 趋近 $1$ 从而保留记忆；而当上下文讨论「水果沙拉」或者某路哈希发生碰撞读出无关特征时，$h_t$ 与 $k_t$ 匹配度低，$\alpha_t$ 趋近 $0$ 就会把这份静态记忆抑制掉。整个过程无需对历史序列做完整 Attention，只需一次单点归一化内积即可完成动态过滤。
 
 ### 3.2 Depthwise Causal Conv1D 与残差注入
 

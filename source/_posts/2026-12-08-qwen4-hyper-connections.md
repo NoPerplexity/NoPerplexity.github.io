@@ -91,7 +91,11 @@ Qwen4 采用 **Bigram（2-gram）** 与 **Trigram（3-gram）** 两种阶数，�
 
 - **Gated DeltaNet（30 层）**：线性注意力 / 状态式记忆机制，每步以门控规则递归更新固定大小的状态矩阵 $S_t = \operatorname{Update}(S_{t-1}, x_t)$ 并读取输出。缓存占用与序列长度无关，适合低开销持续维护全局状态。
 - **Qwen Sparse Attention（10 层）**：保留显式回查具体历史 Token 的能力，但不做全序列密集注意力：
-  1. 索引器按 **每 4 个 Token 一组**划分历史序列；
+  1. 索引器按 **每 4 个 Token 一组**划分历史序列：
+     ```text
+     [t1, t2, t3, t4]  [t5, t6, t7, t8]  [t9, t10, t11, t12]  ...
+          Group 1           Group 2             Group 3
+     ```
   2. 轻量 Indexer 按当前 Query 打分，最多选出 **512 组**（约 $512 \times 4 = 2048$ 个历史 Token，外加末尾未满一组的因果尾部 Token）；
   3. 仅在选中 Token 上运行主注意力（16 Query Heads，2 KV Heads）。
 
