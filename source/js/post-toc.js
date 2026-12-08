@@ -59,12 +59,7 @@
     var header = document.createElement('div');
     header.className = 'post-toc-header';
     header.innerHTML =
-      '<span class="post-toc-title">' +
-        '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">' +
-          '<path d="M2.5 4h11M2.5 8h8.5M2.5 12h10"/>' +
-        '</svg>' +
-        '<span>目录</span>' +
-      '</span>' +
+      '<h3 class="post-toc-title">目录</h3>' +
       '<span class="post-toc-meta">' +
         '<span class="post-toc-progress-text" id="post-toc-progress-text">0%</span>' +
         '<button type="button" class="post-toc-close" aria-label="关闭目录">' +
@@ -72,10 +67,15 @@
             '<path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/>' +
           '</svg>' +
         '</button>' +
-      '</span>' +
-      '<span class="post-toc-progress-track" aria-hidden="true">' +
-        '<span class="post-toc-progress-bar" id="post-toc-progress-bar"></span>' +
       '</span>';
+
+    var card = document.createElement('div');
+    card.className = 'post-toc-card';
+
+    var progressTrack = document.createElement('div');
+    progressTrack.className = 'post-toc-progress-track';
+    progressTrack.setAttribute('aria-hidden', 'true');
+    progressTrack.innerHTML = '<span class="post-toc-progress-bar" id="post-toc-progress-bar"></span>';
 
     var body = document.createElement('div');
     body.className = 'post-toc-body';
@@ -121,8 +121,10 @@
     if (links.length === 0) return;
 
     body.appendChild(list);
+    card.appendChild(progressTrack);
+    card.appendChild(body);
     nav.appendChild(header);
-    nav.appendChild(body);
+    nav.appendChild(card);
     rail.appendChild(nav);
 
     outer.insertBefore(rail, outer.firstChild);

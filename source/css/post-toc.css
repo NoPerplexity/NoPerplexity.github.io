@@ -1,16 +1,15 @@
 /* ==========================================================================
-   Post Left-Sidebar Table of Contents (Hexo Landscape)
+   Post Left-Sidebar Table of Contents (Unified with Hexo Landscape Widgets)
    ========================================================================== */
 
 :root {
   --toc-accent: #258fb8;
-  --toc-accent-soft: rgba(37, 143, 184, 0.09);
-  --toc-surface: rgba(255, 255, 255, 0.96);
-  --toc-border: #dfdfdf;
-  --toc-rail-line: #e4e7ec;
-  --toc-text: #4b5563;
-  --toc-text-muted: #76808f;
-  --toc-heading: #374151;
+  --toc-bg: #ddd;
+  --toc-border: #ccc;
+  --toc-rail-line: #c4c4c4;
+  --toc-text: #555;
+  --toc-text-muted: #777;
+  --toc-caption: #999;
 }
 
 /* Give anchor jumps comfortable breathing room at top of viewport */
@@ -21,90 +20,91 @@
 }
 
 /* --------------------------------------------------------------------------
-   TOC Card & Internal Typography
+   TOC Container — matches Landscape's .widget-wrap / .widget-title / .widget
    -------------------------------------------------------------------------- */
 
 .post-toc {
   box-sizing: border-box;
-  background: var(--toc-surface);
-  border: 1px solid var(--toc-border);
-  border-radius: 6px;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
-  overflow: hidden;
   display: flex;
   flex-direction: column;
   max-height: calc(100vh - 48px);
 }
 
 .post-toc-header {
-  position: relative;
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
   gap: 8px;
-  padding: 12px 14px 10px;
-  border-bottom: 1px solid #eceef2;
+  margin: 0 2px 1em 5px;
+  line-height: 1em;
   flex-shrink: 0;
 }
 
 .post-toc-title {
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  color: var(--toc-heading);
+  margin: 0;
+  font-size: 14px;
+  font-weight: bold;
+  letter-spacing: 2px;
+  line-height: 1em;
   text-transform: uppercase;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.post-toc-title svg {
-  width: 14px;
-  height: 14px;
-  color: var(--toc-accent);
-  flex-shrink: 0;
+  color: var(--toc-caption);
+  text-shadow: 0 1px #fff;
 }
 
 .post-toc-meta {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .post-toc-progress-text {
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
-  color: #9ca3af;
-  font-weight: 500;
+  line-height: 1em;
+  color: var(--toc-caption);
+  text-shadow: 0 1px #fff;
+  font-weight: normal;
 }
 
 .post-toc-close {
   display: none;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  border: none;
-  border-radius: 4px;
+  width: 24px;
+  height: 24px;
+  border: 1px solid transparent;
+  border-radius: 3px;
   background: transparent;
-  color: #6b7280;
+  color: #777;
   cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .post-toc-close:hover {
-  background: #f3f4f6;
-  color: #1f2937;
+  background: #ddd;
+  border-color: #ccc;
+  color: #333;
+}
+
+.post-toc-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--toc-bg);
+  box-shadow: 0 -1px 4px var(--toc-border) inset;
+  border: 1px solid var(--toc-border);
+  border-radius: 3px;
+  overflow: hidden;
+  color: var(--toc-text-muted);
+  text-shadow: 0 1px rgba(255, 255, 255, 0.75);
 }
 
 .post-toc-progress-track {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -1px;
+  position: relative;
   height: 2px;
-  background: transparent;
-  pointer-events: none;
+  background: rgba(0, 0, 0, 0.04);
+  flex-shrink: 0;
 }
 
 .post-toc-progress-bar {
@@ -119,9 +119,9 @@
   position: relative;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 10px 10px 12px;
+  padding: 12px 12px 14px 14px;
   scrollbar-width: thin;
-  scrollbar-color: #d1d5db transparent;
+  scrollbar-color: #bcbcbc transparent;
 }
 
 .post-toc-body::-webkit-scrollbar {
@@ -133,12 +133,12 @@
 }
 
 .post-toc-body::-webkit-scrollbar-thumb {
-  background: #d1d5db;
+  background: #bcbcbc;
   border-radius: 999px;
 }
 
 .post-toc-body::-webkit-scrollbar-thumb:hover {
-  background: #9ca3af;
+  background: #999;
 }
 
 .post-toc-list {
@@ -154,7 +154,7 @@
 }
 
 .post-toc-item.is-h2 {
-  margin-top: 4px;
+  margin-top: 3px;
 }
 
 .post-toc-item.is-h2:first-child {
@@ -165,11 +165,11 @@
   display: block;
   position: relative;
   margin-left: -1.5px;
-  padding: 5px 8px 5px 12px;
+  padding: 4px 8px 4px 11px;
   border-left: 2px solid transparent;
-  border-radius: 0 4px 4px 0;
+  border-radius: 0 3px 3px 0;
   font-size: 13px;
-  line-height: 1.45;
+  line-height: 1.48;
   color: var(--toc-text);
   text-decoration: none;
   word-break: break-word;
@@ -181,30 +181,30 @@
 }
 
 .post-toc-item.is-h3 > .post-toc-link {
-  padding-left: 22px;
-  padding-top: 3.5px;
-  padding-bottom: 3.5px;
+  padding-left: 20px;
+  padding-top: 3px;
+  padding-bottom: 3px;
   font-size: 12px;
-  line-height: 1.42;
+  line-height: 1.45;
   color: var(--toc-text-muted);
 }
 
 .post-toc-link:hover {
   color: var(--toc-accent);
-  background: rgba(37, 143, 184, 0.05);
+  background: rgba(255, 255, 255, 0.35);
 }
 
 .post-toc-link.is-active {
   color: var(--toc-accent);
   font-weight: 600;
   border-left-color: var(--toc-accent);
-  background: var(--toc-accent-soft);
+  background: rgba(255, 255, 255, 0.62);
 }
 
 /* --------------------------------------------------------------------------
    Wide Desktop (>= 1720px):
-   Keep .outer (1220px) completely untouched and place TOC in the left blank
-   margin right next to the article, sticking cleanly below the header.
+   Keep .outer (1220px) untouched and place TOC in the left blank margin,
+   aligned with both .article-meta / .widget-title and .article-inner / .widget.
    -------------------------------------------------------------------------- */
 
 @media screen and (min-width: 1720px) {
@@ -214,7 +214,7 @@
 
   .post-toc-rail {
     position: absolute;
-    top: 78px;
+    top: 50px;
     bottom: 50px;
     right: calc(100% - 10px);
     width: 228px;
@@ -236,8 +236,7 @@
 
 /* --------------------------------------------------------------------------
    Standard Laptop / Medium Desktop (1200px - 1719px):
-   Balanced 3-column grid (Left TOC | Article | Right Sidebar) so the TOC
-   still lives on the left of the article without hiding the right sidebar.
+   Balanced 3-column grid (Left TOC | Article | Right Sidebar)
    -------------------------------------------------------------------------- */
 
 @media screen and (min-width: 1200px) and (max-width: 1719px) {
@@ -260,7 +259,7 @@
   #wrap > .outer.has-post-toc > .post-toc-rail {
     grid-column: 1;
     align-self: stretch;
-    padding: 78px 0 50px;
+    padding: 50px 0;
     min-width: 0;
   }
 
@@ -296,7 +295,7 @@
 
 /* --------------------------------------------------------------------------
    Tablet & Mobile (< 1200px):
-   Floating compact button + slide-over left TOC drawer
+   Landscape-styled floating button + slide-over left TOC drawer
    -------------------------------------------------------------------------- */
 
 .post-toc-fab,
@@ -307,33 +306,35 @@
 @media screen and (max-width: 1199px) {
   .post-toc-fab {
     position: fixed;
-    left: 18px;
-    bottom: 22px;
+    left: 16px;
+    bottom: 20px;
     z-index: 40;
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 9px 14px;
-    border: 1px solid #d7dce2;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.96);
-    color: var(--toc-heading);
+    padding: 8px 13px;
+    border: 1px solid #c5c5c5;
+    border-radius: 3px;
+    background: #e2e2e2;
+    color: #555;
+    text-shadow: 0 1px #fff;
     font-size: 13px;
-    font-weight: 600;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
+    font-weight: bold;
+    letter-spacing: 1px;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14), 0 -1px 3px #ccc inset;
     cursor: pointer;
-    transition: transform 0.15s ease, box-shadow 0.15s ease, color 0.15s ease;
+    transition: color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
   }
 
   .post-toc-fab:hover {
     color: var(--toc-accent);
-    transform: translateY(-1px);
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
+    background: #e9e9e9;
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.18), 0 -1px 3px #ccc inset;
   }
 
   .post-toc-fab svg {
-    width: 15px;
-    height: 15px;
+    width: 14px;
+    height: 14px;
     color: var(--toc-accent);
   }
 
@@ -342,7 +343,7 @@
     position: fixed;
     inset: 0;
     z-index: 45;
-    background: rgba(15, 23, 42, 0.36);
+    background: rgba(0, 0, 0, 0.35);
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
@@ -377,10 +378,19 @@
   .post-toc {
     height: 100%;
     max-height: 100vh;
-    border: none;
-    border-right: 1px solid var(--toc-border);
-    border-radius: 0;
-    box-shadow: 4px 0 24px rgba(0, 0, 0, 0.16);
+    padding: 16px 14px 14px;
+    background: #eee;
+    border-right: 1px solid #ccc;
+    box-shadow: 4px 0 20px rgba(0, 0, 0, 0.16);
+  }
+
+  .post-toc-header {
+    margin: 0 2px 12px 4px;
+    align-items: center;
+  }
+
+  .post-toc-card {
+    flex: 1 1 auto;
   }
 
   .post-toc-close {
