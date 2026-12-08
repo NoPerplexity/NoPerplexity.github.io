@@ -1,0 +1,397 @@
+/* ==========================================================================
+   Post Left-Sidebar Table of Contents (Hexo Landscape)
+   ========================================================================== */
+
+:root {
+  --toc-accent: #258fb8;
+  --toc-accent-soft: rgba(37, 143, 184, 0.09);
+  --toc-surface: rgba(255, 255, 255, 0.96);
+  --toc-border: #dfdfdf;
+  --toc-rail-line: #e4e7ec;
+  --toc-text: #4b5563;
+  --toc-text-muted: #76808f;
+  --toc-heading: #374151;
+}
+
+/* Give anchor jumps comfortable breathing room at top of viewport */
+.article-entry h2,
+.article-entry h3,
+.article-entry h4 {
+  scroll-margin-top: 28px;
+}
+
+/* --------------------------------------------------------------------------
+   TOC Card & Internal Typography
+   -------------------------------------------------------------------------- */
+
+.post-toc {
+  box-sizing: border-box;
+  background: var(--toc-surface);
+  border: 1px solid var(--toc-border);
+  border-radius: 6px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 48px);
+}
+
+.post-toc-header {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid #eceef2;
+  flex-shrink: 0;
+}
+
+.post-toc-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--toc-heading);
+  text-transform: uppercase;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.post-toc-title svg {
+  width: 14px;
+  height: 14px;
+  color: var(--toc-accent);
+  flex-shrink: 0;
+}
+
+.post-toc-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.post-toc-progress-text {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #9ca3af;
+  font-weight: 500;
+}
+
+.post-toc-close {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #6b7280;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.post-toc-close:hover {
+  background: #f3f4f6;
+  color: #1f2937;
+}
+
+.post-toc-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: transparent;
+  pointer-events: none;
+}
+
+.post-toc-progress-bar {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: var(--toc-accent);
+  transition: width 0.12s linear;
+}
+
+.post-toc-body {
+  position: relative;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 10px 12px;
+  scrollbar-width: thin;
+  scrollbar-color: #d1d5db transparent;
+}
+
+.post-toc-body::-webkit-scrollbar {
+  width: 4px;
+}
+
+.post-toc-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.post-toc-body::-webkit-scrollbar-thumb {
+  background: #d1d5db;
+  border-radius: 999px;
+}
+
+.post-toc-body::-webkit-scrollbar-thumb:hover {
+  background: #9ca3af;
+}
+
+.post-toc-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-left: 1.5px solid var(--toc-rail-line);
+}
+
+.post-toc-item {
+  margin: 0;
+  padding: 0;
+}
+
+.post-toc-item.is-h2 {
+  margin-top: 4px;
+}
+
+.post-toc-item.is-h2:first-child {
+  margin-top: 0;
+}
+
+.post-toc-link {
+  display: block;
+  position: relative;
+  margin-left: -1.5px;
+  padding: 5px 8px 5px 12px;
+  border-left: 2px solid transparent;
+  border-radius: 0 4px 4px 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--toc-text);
+  text-decoration: none;
+  word-break: break-word;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.post-toc-item.is-h2 > .post-toc-link {
+  font-weight: 500;
+}
+
+.post-toc-item.is-h3 > .post-toc-link {
+  padding-left: 22px;
+  padding-top: 3.5px;
+  padding-bottom: 3.5px;
+  font-size: 12px;
+  line-height: 1.42;
+  color: var(--toc-text-muted);
+}
+
+.post-toc-link:hover {
+  color: var(--toc-accent);
+  background: rgba(37, 143, 184, 0.05);
+}
+
+.post-toc-link.is-active {
+  color: var(--toc-accent);
+  font-weight: 600;
+  border-left-color: var(--toc-accent);
+  background: var(--toc-accent-soft);
+}
+
+/* --------------------------------------------------------------------------
+   Wide Desktop (>= 1720px):
+   Keep .outer (1220px) completely untouched and place TOC in the left blank
+   margin right next to the article, sticking cleanly below the header.
+   -------------------------------------------------------------------------- */
+
+@media screen and (min-width: 1720px) {
+  #wrap > .outer.has-post-toc {
+    position: relative;
+  }
+
+  .post-toc-rail {
+    position: absolute;
+    top: 78px;
+    bottom: 50px;
+    right: calc(100% - 10px);
+    width: 228px;
+    z-index: 10;
+  }
+
+  .post-toc {
+    position: sticky;
+    top: 24px;
+  }
+}
+
+@media screen and (min-width: 1840px) {
+  .post-toc-rail {
+    width: 248px;
+    right: calc(100% - 6px);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Standard Laptop / Medium Desktop (1200px - 1719px):
+   Balanced 3-column grid (Left TOC | Article | Right Sidebar) so the TOC
+   still lives on the left of the article without hiding the right sidebar.
+   -------------------------------------------------------------------------- */
+
+@media screen and (min-width: 1200px) and (max-width: 1719px) {
+  #wrap > .outer.has-post-toc {
+    display: grid;
+    grid-template-columns: 224px minmax(0, 1fr) 252px;
+    column-gap: 24px;
+    max-width: 1480px;
+    box-sizing: border-box;
+    padding: 0 24px;
+    align-items: start;
+  }
+
+  #wrap > .outer.has-post-toc::before,
+  #wrap > .outer.has-post-toc::after {
+    display: none;
+    content: none;
+  }
+
+  #wrap > .outer.has-post-toc > .post-toc-rail {
+    grid-column: 1;
+    align-self: stretch;
+    padding: 78px 0 50px;
+    min-width: 0;
+  }
+
+  #wrap > .outer.has-post-toc > #main {
+    grid-column: 2;
+    float: none;
+    width: auto;
+    margin: 0;
+    min-width: 0;
+  }
+
+  #wrap > .outer.has-post-toc > #sidebar {
+    grid-column: 3;
+    float: none;
+    width: auto;
+    margin: 0;
+    min-width: 0;
+  }
+
+  .post-toc {
+    position: sticky;
+    top: 24px;
+  }
+}
+
+@media screen and (min-width: 1200px) and (max-width: 1359px) {
+  #wrap > .outer.has-post-toc {
+    grid-template-columns: 204px minmax(0, 1fr) 224px;
+    column-gap: 18px;
+    padding: 0 18px;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Tablet & Mobile (< 1200px):
+   Floating compact button + slide-over left TOC drawer
+   -------------------------------------------------------------------------- */
+
+.post-toc-fab,
+.post-toc-backdrop {
+  display: none;
+}
+
+@media screen and (max-width: 1199px) {
+  .post-toc-fab {
+    position: fixed;
+    left: 18px;
+    bottom: 22px;
+    z-index: 40;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 9px 14px;
+    border: 1px solid #d7dce2;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.96);
+    color: var(--toc-heading);
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
+    cursor: pointer;
+    transition: transform 0.15s ease, box-shadow 0.15s ease, color 0.15s ease;
+  }
+
+  .post-toc-fab:hover {
+    color: var(--toc-accent);
+    transform: translateY(-1px);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
+  }
+
+  .post-toc-fab svg {
+    width: 15px;
+    height: 15px;
+    color: var(--toc-accent);
+  }
+
+  .post-toc-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 45;
+    background: rgba(15, 23, 42, 0.36);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 0.2s ease, visibility 0.2s ease;
+  }
+
+  body.post-toc-drawer-open .post-toc-backdrop {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  .post-toc-rail {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: min(300px, 84vw);
+    z-index: 50;
+    transform: translateX(-100%);
+    visibility: hidden;
+    pointer-events: none;
+    transition: transform 0.22s ease, visibility 0.22s ease;
+  }
+
+  body.post-toc-drawer-open .post-toc-rail {
+    transform: translateX(0);
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  .post-toc {
+    height: 100%;
+    max-height: 100vh;
+    border: none;
+    border-right: 1px solid var(--toc-border);
+    border-radius: 0;
+    box-shadow: 4px 0 24px rgba(0, 0, 0, 0.16);
+  }
+
+  .post-toc-close {
+    display: inline-flex;
+  }
+}
+
+@media print {
+  .post-toc-rail,
+  .post-toc-fab,
+  .post-toc-backdrop {
+    display: none !important;
+  }
+}
