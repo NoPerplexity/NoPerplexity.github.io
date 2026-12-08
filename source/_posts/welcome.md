@@ -1,6 +1,7 @@
 ---
 title: 欢迎来到我的技术博客
 date: 2026-12-08 22:00:00
+sticky: 100
 tags:
   - 随笔
 categories:
