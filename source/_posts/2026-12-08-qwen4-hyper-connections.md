@@ -15,6 +15,130 @@ tags:
   - GGUF
 ---
 
+
+<style id="qwen4-fixed-toc-style">
+/* Desktop: fixed left TOC, independently scrolling article */
+@media screen and (min-width: 1100px) {
+  .outer:has(#qwen4-fixed-toc) { max-width: 1460px; }
+  #main:has(#qwen4-fixed-toc) {
+    float: none !important;
+    width: calc(100% - 270px) !important;
+    margin-left: 270px;
+  }
+  .outer:has(#qwen4-fixed-toc) > #sidebar { display: none !important; }
+  #qwen4-fixed-toc {
+    position: fixed;
+    z-index: 20;
+    top: 108px;
+    left: max(18px, calc((100vw - 1460px) / 2 + 18px));
+    width: 225px;
+    max-height: calc(100vh - 132px);
+    overflow-y: auto;
+    padding: 18px 16px;
+    box-sizing: border-box;
+    background: rgba(255,255,255,.96);
+    border: 1px solid #e6e8eb;
+    border-radius: 10px;
+    box-shadow: 0 4px 18px rgba(0,0,0,.05);
+  }
+}
+#qwen4-fixed-toc {
+  font-size: 13px;
+  line-height: 1.55;
+}
+#qwen4-fixed-toc .toc-heading {
+  margin: 0 0 12px;
+  font-size: 14px;
+  font-weight: 700;
+  color: #333;
+}
+#qwen4-fixed-toc ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+#qwen4-fixed-toc li { margin: 5px 0; }
+#qwen4-fixed-toc li.toc-h3 { padding-left: 13px; font-size: 12px; }
+#qwen4-fixed-toc a {
+  display: block;
+  color: #697586;
+  text-decoration: none;
+  border-left: 2px solid transparent;
+  padding: 2px 0 2px 9px;
+}
+#qwen4-fixed-toc a:hover,
+#qwen4-fixed-toc a.is-active {
+  color: #258fb8;
+  border-left-color: #258fb8;
+}
+@media screen and (max-width: 1099px) {
+  #qwen4-fixed-toc {
+    position: static;
+    width: auto;
+    max-height: 260px;
+    overflow-y: auto;
+    margin: 0 0 24px;
+    padding: 16px;
+    background: #fff;
+    border: 1px solid #e6e8eb;
+    border-radius: 8px;
+  }
+}
+.article-entry h2, .article-entry h3 { scroll-margin-top: 28px; }
+</style>
+<nav id="qwen4-fixed-toc" aria-label="文章目录">
+  <div class="toc-heading">文章目录</div>
+  <ol id="qwen4-toc-list"><li>正在生成目录…</li></ol>
+</nav>
+<script>
+(function () {
+  function buildQwenToc() {
+    var nav = document.getElementById('qwen4-fixed-toc');
+    var list = document.getElementById('qwen4-toc-list');
+    var article = document.querySelector('.article-entry');
+    if (!nav || !list || !article) return;
+    var headings = Array.prototype.slice.call(article.querySelectorAll('h2, h3'));
+    list.innerHTML = '';
+    headings.forEach(function (heading, index) {
+      var id = 'qwen4-section-' + index;
+      heading.id = id;
+      var item = document.createElement('li');
+      item.className = heading.tagName.toLowerCase() === 'h3' ? 'toc-h3' : 'toc-h2';
+      var link = document.createElement('a');
+      link.href = '#' + id;
+      link.textContent = heading.textContent.trim();
+      link.addEventListener('click', function (event) {
+        event.preventDefault();
+        heading.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (history.replaceState) history.replaceState(null, '', '#' + id);
+      });
+      item.appendChild(link);
+      list.appendChild(item);
+    });
+    if (!headings.length) nav.style.display = 'none';
+
+    if ('IntersectionObserver' in window) {
+      var links = list.querySelectorAll('a');
+      var observer = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          if (entry.isIntersecting) {
+            links.forEach(function (link) { link.classList.remove('is-active'); });
+            var active = list.querySelector('a[href="#' + entry.target.id + '"]');
+            if (active) active.classList.add('is-active');
+          }
+        });
+      }, { rootMargin: '-12% 0px -72% 0px' });
+      headings.forEach(function (heading) { observer.observe(heading); });
+    }
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', buildQwenToc);
+  } else {
+    buildQwenToc();
+  }
+})();
+</script>
+
 # 从输入到输出，Step by Step 拆解 Qwen4-35B-A3B
 
 最近我围绕 Qwen4-35B-A3B 连续研究了几个问题：
