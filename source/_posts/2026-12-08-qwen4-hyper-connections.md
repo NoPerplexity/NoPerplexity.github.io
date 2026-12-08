@@ -85,24 +85,95 @@ Qwen4 采用 **Bigram（2-gram）** 与 **Trigram（3-gram）** 两种阶数，�
 
 ---
 
-## 3. 3:1 混合注意力：Gated DeltaNet 与 QSA
+## 3. 3:1 混合注意力：Gated DeltaNet 与 Qwen Sparse Attention（QSA）
 
-为支持原生 1M 上下文并控住 KV Cache 与计算开销，40 层解码器按 `10 × Block` 堆叠，每个 Block 为 **3 层 Gated DeltaNet + 1 层 Qwen Sparse Attention（QSA）**，每层后接 MoE。
+为在原生 **1M（1,048,576）** 上下文下同时控住计算量、HBM 访存带宽与 KV Cache 显存容量，Qwen4-35B-A3B 的 40 层解码器按 `10 × Block` 堆叠，每个 Block 为 **3 层 Gated DeltaNet + 1 层 Qwen Sparse Attention（QSA）**（每层后接 MoE）：
 
-- **Gated DeltaNet（30 层）**：线性注意力 / 状态式记忆机制，每步以门控规则递归更新固定大小的状态矩阵 $S_t = \operatorname{Update}(S_{t-1}, x_t)$ 并读取输出。缓存占用与序列长度无关，适合低开销持续维护全局状态。
-- **Qwen Sparse Attention（10 层）**：保留显式回查具体历史 Token 的能力，但不做全序列密集注意力：
-  1. 索引器按 **每 4 个 Token 一组**划分历史序列：
-     ```text
-     [t1, t2, t3, t4]  [t5, t6, t7, t8]  [t9, t10, t11, t12]  ...
-          Group 1           Group 2             Group 3
-     ```
-  2. 轻量 Indexer 按当前 Query 打分，最多选出 **512 组**（约 $512 \times 4 = 2048$ 个历史 Token，外加末尾未满一组的因果尾部 Token）；
-  3. 仅在选中 Token 上运行主注意力（16 Query Heads，2 KV Heads）。
-
-| 维度 | Gated DeltaNet（每 4 层前 3 层） | Qwen Sparse Attention（每 4 层第 4 层） |
+| 维度 | Gated DeltaNet（30 层，每 4 层前 3 层） | Qwen Sparse Attention（10 层，每 4 层第 4 层） |
 | --- | --- | --- |
-| 历史访问方式 | 固定大小压缩状态（隐式） | 按组筛选 Top-512 组精确访问（显式） |
-| 长上下文优势 | 状态内存恒定、解码吞吐高 | 保留长距离精准回忆与拷贝能力 |
+| 公开头配置 | 32 V Heads / 16 QK Heads，Head Dim = 128 | 16 Q Heads / 2 KV Heads，Head Dim = 256（RoPE 64） |
+| 历史访问方式 | 递归更新固定大小的压缩状态 $S_t = \operatorname{Update}(S_{t-1}, x_t)$ | 通过轻量 Indexer 筛选 Top-512 块后显式精确检索 |
+| 显存随长度 $L$ 增长 | 否（状态大小恒定） | 是（仅这 10 层保存随 $L$ 增长的 KV Cache） |
+
+Gated DeltaNet 负责低开销的持续状态记忆，而 QSA 负责周期性地从百万级历史中精准回查关键位置。下面重点拆解 QSA 的工作机制以及它究竟省掉了多少算力和访存。
+
+### 3.1 QSA 工作机制：4-Token 微块分组 + MQA Indexer
+
+Qwen4-35B-A3B 模型卡给出的 QSA 完整参数为：
+
+- **主注意力（GQA）**：$H_Q = 16$，$H_{KV} = 2$，$D = 256$；
+- **轻量 Indexer（MQA）**：$H_{Q,\text{idx}} = 4$，$H_{K,\text{idx}} = 1$（共享单个 Key Head，不存 Value），$D_{\text{idx}} = 128$；
+- **选择粒度与预算**：微块大小 $B = 4$ 个 Token，每个 Query 最多选择 **512 个完整微块**（即最多 $512 \times 4 = 2{,}048$ 个历史 Token），再加上序列末尾尚未凑满 4 个 Token 的当前因果尾部。
+
+具体执行分三步：
+
+1. **按 4-Token 微块池化构建索引 Key**：对历史前缀每 4 个连续 Token 分成 1 组，将块内 Key 均值池化、归一化并施加块首位置的 RoPE，得到长度为 $L/4$ 的压缩索引键序列 $K_{\text{idx}}$：
+   ```text
+   [t1, t2, t3, t4]   [t5, t6, t7, t8]   [t9, t10, t11, t12]  ...  [末尾 < 4 tokens]
+        Block 1            Block 2             Block 3                直接保留（因果尾部）
+   ```
+2. **Indexer 粗筛打分**：用当前 Query 的 4 个 Indexer Head 对全部 $L/4$ 个块计算相似度并取 Top-512 块；
+3. **展开并执行稀疏主注意力**：把选中的 512 个块展开回对应的 2,048 个原始 Token 位置（加因果尾部），只在这批 Token 上跑 16Q / 2KV、$D = 256$ 的主注意力计算。
+
+### 3.2 算力（FLOPs）节约了多少？
+
+以单个 QSA 层在上下文长度 $L$ 下的**单步 Decode** 为例（Prefill 阶段长序列下比例同理）：
+
+- **同等配置 Full Attention**（$H_Q = 16, D = 256$，对全部 $L$ 个位置做 $QK^\top$ 与 $PV$）：
+  $$
+  \text{FLOPs}_{\text{full}}(L) = 4 H_Q D L = 4 \times 16 \times 256 \times L = 16{,}384\, L
+  $$
+- **QSA**（Indexer 扫 $L/4$ 个块做 $Q_{\text{idx}} K_{\text{idx}}^\top$ + 主注意力固定只算 $M = 2{,}048$ 个 Token）：
+  $$
+  \text{FLOPs}_{\text{idx}}(L) = 2 H_{Q,\text{idx}} D_{\text{idx}} \cdot \frac{L}{4} = 2 \times 4 \times 128 \times \frac{L}{4} = 256\, L
+  $$
+  $$
+  \text{FLOPs}_{\text{main}} = 4 \times 16 \times 256 \times 2{,}048 \approx 33.55\text{ MFLOPs（常数）}
+  $$
+  $$
+  \text{FLOPs}_{\text{QSA}}(L) = 256\, L + 33.55\text{M}
+  $$
+
+可以看到，随着 $L$ 增长，QSA 的线性项只有 Full Attention 的 **$256 / 16{,}384 = 1/64$（约 1.56%）**，主注意力则被封顶在常数 33.55 MFLOPs：
+
+| 上下文长度 $L$ | Full Attention（每层/Token） | QSA（Indexer + 主注意力） | 算力压缩比 / 节约比例 |
+| --- | ---: | ---: | ---: |
+| **128K** ($131{,}072$) | $2.15\text{ GFLOPs}$ | $33.55\text{M} + 33.55\text{M} = \mathbf{67.1\text{ MFLOPs}}$ | **$32.0\times$**（省 **96.9%**） |
+| **1M** ($1{,}048{,}576$) | $17.18\text{ GFLOPs}$ | $268.4\text{M} + 33.55\text{M} = \mathbf{302.0\text{ MFLOPs}}$ | **$56.9\times$**（省 **98.2%**） |
+
+### 3.3 访存（HBM 带宽）节约了多少？
+
+LLM Decode 阶段本质上是 **Memory-Bandwidth Bound**，真正卡住生成速度的不是 FLOPs，而是每生成一个 Token 要从 HBM 扫多少字节的 KV Cache：
+
+- **主 KV Cache 每 Token 大小**（BF16 = 2B，$H_{KV} = 2$，K/V 各一份，$D = 256$）：
+  $$
+  2 \text{ (K\&V)} \times 2 \times 256 \times 2\text{ B} = 2{,}048\text{ B} = 2\text{ KiB / Token / Layer}
+  $$
+- **Indexer Key Cache 每 Token 均摊大小**（每 4 个 Token 仅存 1 个 $H_{K,\text{idx}}=1, D_{\text{idx}}=128$ 的块级 Key）：
+  - BF16 索引缓存：$128 \times 2 / 4 = 64\text{ B / Token}$；
+  - FP8 索引缓存（vLLM 推荐配置 `--attention-config.indexer_kv_dtype fp8`）：$128 \times 1 / 4 = \mathbf{32\text{ B / Token}}$。
+
+对比每步 Decode **单 QSA 层**的 HBM 读取量：
+
+- **Full Attention**：必须扫描全部 $L$ 个 Token 的主 KV，即 $2{,}048\, L\text{ B}$；
+- **QSA**：先顺序扫描 $L/4$ 个块的 Indexer Key，再只读取选中的 512 块（固定 $2{,}048 \times 2\text{ KiB} = \mathbf{4\text{ MiB}}$）主 KV：
+
+| 上下文长度 $L$ | Full Attention 访存（每层） | QSA 访存（BF16 索引） | QSA 访存（FP8 索引） | FP8 索引下访存压缩比 |
+| --- | ---: | ---: | ---: | ---: |
+| **128K** | $256\text{ MiB}$ | $8 + 4 = \mathbf{12\text{ MiB}}$（$21.3\times$） | $4 + 4 = \mathbf{8\text{ MiB}}$ | **$32.0\times$**（省 **96.9%**） |
+| **1M** | $2{,}048\text{ MiB}$（$2\text{ GiB}$） | $64 + 4 = \mathbf{68\text{ MiB}}$（$30.1\times$） | $32 + 4 = \mathbf{36\text{ MiB}}$ | **$56.9\times$**（省 **98.2%**） |
+
+换算到全模型 **10 层 QSA**：在 **1M 上下文**下，单步 Decode 的注意力 KV 读取量从 Full Attention 的 **20 GiB / Token** 直接降到 **360 MiB / Token**（FP8 索引）。这也是 Qwen 团队在 1M 长度下能够测得注意力算子最高 **10.2× Prefill** 与 **6.6× Decode** 实测加速的根本原因（实际加速受 Kernel 调度、Top-K 排序与固定开销影响，会低于纯理论带宽比，但长序列收益依然非常可观）。
+
+### 3.4 容易混淆的一点：显存容量 vs 访存带宽，以及与 DSA 的差异
+
+1. **区分「KV 存储容量」与「KV 读取带宽」**：
+   - **QSA 省的是读取带宽和算力，不减少本层的 KV 存储容量**——因为未来任意一步都可能选中历史任意位置，所以 10 层 QSA 仍需保存全部 $L$ 个 Token 的主 KV，外加极小的 Indexer Key Cache（FP8 下仅额外增加 $32 / 2{,}048 = \mathbf{1.56\%}$）。
+   - **全模型显存容量大减（省 75%）靠的是 3:1 混合架构**：40 层里只有 10 层 QSA 需要按长度增长 KV Cache，另外 30 层 Gated DeltaNet 状态大小恒定。在 1M 长度、BF16 主 KV 下，10 层 QSA 总 KV 存储约 **20 GiB**（加 FP8 Indexer 仅约 **20.31 GiB**），而同等 40 层全注意力则需要 **80 GiB**。
+2. **为什么选 4-Token 微块，而不是像 DeepSeek Sparse Attention（DSA）那样逐 Token 选择？**
+   - 相比 DSA 对每个单独 Token 建索引并选 Top-2,048 位置，QSA 的 4-Token 块级选择把 **Indexer 序列长度、打分 FLOPs 和 Indexer 缓存体积直接再砍 4 倍**；
+   - Top-K 筛选与元数据维护的规模也缩小 4 倍（选 512 块而非 2,048 个散点）；
+   - 在 GPU 访存上，每次拉取 4 个连续 Token 的 KV 切片比随机单 Token Gather 更容易做到 **Memory Coalescing（合并访存）**，显著提高长序列稀疏注意力的实际带宽利用率。
 
 ---
 
