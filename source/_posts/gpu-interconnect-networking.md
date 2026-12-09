@@ -101,6 +101,12 @@ flowchart TB
 1. **并发上行 + 芯片内硬件归约**：8 张 GPU 同时把各自数据发进 NVSwitch（每卡仅发 $1 \times M$），交换芯片内部的硬件 ALU 直接在转发途中把 8 份对应元素相加：$y = x_0 + x_1 + \dots + x_7$；
 2. **硬件多播下行**：NVSwitch 的多播引擎将唯一的求和结果 $y$ 一次性复制 8 份广播回全部 GPU（每卡仅收 $1 \times M$）。
 
+```mermaid
+flowchart TB
+    G["8 张 GPU（GPU 0 ~ GPU 7）"] -->|"Step 1: 并发上行（每卡仅发 1×M）"| S["NVSwitch 3/4 内部 SHARP 引擎<br/>硬件 ALU 原地求和：y = x0 + ... + x7"]
+    S -->|"Step 2: 硬件多播下行（每卡仅收 1×M）"| G
+```
+
 借助全双工流水线（上行发下一块的同时下行收上一块结果），耗时直接腰斩至：
 $$T_{\text{NVLS}} \approx \frac{M}{B}$$
 有效带宽逼近传统 Ring 的 **2 倍**，跳数从 $2(N-1)$ 降为 **1 跳去 + 1 跳回**；配合 Hopper/Blackwell 新增的 `multimem` 多播内存指令，几乎不占用 GPU SM 算力，且 8 张卡收到同一份硬件求和副本，天然保证跨卡结果逐比特一致。
