@@ -164,27 +164,15 @@ flowchart TB
 
 ---
 
-## 6. 跨机网络底座：为什么不是普通以太网？
+## 6. 网络底座简述：为什么必须上 RDMA？
 
-PD 分离对跨机带宽与延迟极其敏感，真实 AI 推理集群的互联通常分为 4 个层级：
+PD 分离对跨机带宽与延迟极其敏感，不能跑在普通 TCP/IP 以太网上（带宽小，且数据要经由 CPU 与内核 Socket 反复拷贝，网卡未满 CPU 已先打满）。生产集群通常依赖三类高速互联：
 
-| 互联方案 | 物理介质 / 协议 | 单卡常见带宽 | GPUDirect RDMA | 适用性与特点 |
-| --- | --- | --- | --- | --- |
-| **普通 TCP/IP 以太网** | 通用数据中心网络 | 10~100 Gbps（常整机共享） | ❌（经 CPU 与内核拷贝） | **不适合 PD 分离**：带宽不足且 CPU 跑协议栈先被打满 |
-| **高速以太网 + RoCEv2** | 开放以太网（200G / 400G / 800GbE） | 400 Gbps（50 GB/s，每卡 1 网卡） | ✅（UDP/IP 封装 RDMA） | **云厂商与国内大厂主流**（如 Spectrum-X），性价比高，需配无损流控 |
-| **InfiniBand（IB）** | 专用 HPC/AI 网络（Quantum-2 / X800） | 400~800 Gbps（50~100 GB/s） | ✅（原生硬件无损 RDMA） | 延迟最低、原生无损、开箱即用，但成本高且厂商绑定强 |
-| **NVLink 超节点（如 NVL72）** | 跨刀片机 NVLink Switch | **1.8 TB/s** 双向 | ✅（直接显存 Load/Store） | 72 卡域内跨机直接走 NVLink 搬 KV，几乎零感知开销 |
+- **高速以太网 + RoCEv2**（200G / 400G / 800GbE）：通过 UDP/IP 封装 RDMA，支持 **GPUDirect RDMA（绕过 CPU 与内核、GPU 显存直达网卡）**，性价比高，是云厂商与大厂主流；面对 `P = TP8 → D = TP1` 等多打一 Incast 流量时，需配合 PFC + ECN/DCQCN 与多路径喷洒防丢包。
+- **InfiniBand（IB）**：原生硬件无损 RDMA，延迟最低、开箱即用，但成本更高。
+- **NVLink 超节点（如 GB200 NVL72）**：72 卡域内跨刀片机直接走 NVLink Switch（单卡 1.8 TB/s 双向带宽）搬运 KV，几乎零感知开销。
 
-### 6.1 为什么必须上 GPUDirect RDMA？
-
-- **普通 TCP/IP 的拷贝地狱**：`GPU HBM → PCIe → CPU 内存 → OS 内核 Socket Buffer → NIC`，传 10 GB KV Cache 会触发海量拷贝与 CPU 软中断，网卡未满 CPU 已先 100% 过载。
-- **GPUDirect RDMA（IB 与 RoCEv2 均支持）**：`P-GPU HBM → PCIe Switch → P-NIC → 交换机 → D-NIC → PCIe Switch → D-GPU HBM`，全程**绕过双方 CPU 和操作系统内核**，零拷贝、微秒级延迟。
-
-### 6.2 以太网 RoCEv2 如何抗住 Incast？
-
-面对 `P = TP8 → D = TP1` 这种多打一的 Incast 流量，IB 依靠硬件 Credit 流控原生无损；而传统以太网一旦交换机缓存打满丢包，RoCEv2 触发重传会导致吞吐断崖式下跌。因此工业界在以太网集群上普遍组合使用：
-- **底层网络**：PFC（优先级流控）+ ECN / DCQCN（显式拥塞通知）+ **Packet Spraying（多路径包喷洒）**（如 NVIDIA Spectrum-X、AWS EFA、Google Falcon）；
-- **软件传输层**：Mooncake TE / NIXL 的层间交错调度与发送速率平滑。
+> 关于机内互联（PCIe / NVLink / NVSwitch）与跨机网络（IB / RoCEv2 / 拓扑与拥塞控制）的底层细节，将在后续独立文章中专门展开。
 
 ---
 
