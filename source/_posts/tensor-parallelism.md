@@ -112,19 +112,17 @@ $$
 - **$W_O$（Row Parallel）**：按输入维（即拼接后的本地 Head 输出维）按行切分，算完局部 $[B, L, H]$ 后做 **1 次 `All-Reduce`**。
 
 ```mermaid
-flowchart LR
-    X["输入 X<br/>[B, L, H]"]
-    QKV["W_Q / W_K / W_V<br/>Column Parallel<br/>按 Head 切分"]
-    ATT["本地 Attention + KV Cache<br/>每卡 H_Q/N, H_KV/N"]
-    WO["W_O<br/>Row Parallel"]
-    AR1["All-Reduce #1"]
+flowchart TB
+    subgraph ATT_BLK["Self-Attention 子层（1 次 All-Reduce）"]
+      direction LR
+      X["输入 X<br/>[B, L, H]"] --> QKV["W_Q / W_K / W_V<br/>Column Parallel"] --> ATT["本地 Attention<br/>+ KV Cache"] --> WO["W_O<br/>Row Parallel"] --> AR1["All-Reduce #1"]
+    end
     NORM["Residual + RMSNorm"]
-    GU["W_gate / W_up<br/>Column Parallel"]
-    ACT["本地 SiLU ⊙ Up"]
-    WD["W_down<br/>Row Parallel"]
-    AR2["All-Reduce #2"]
-    OUT["Layer 输出<br/>[B, L, H]"]
-    X --> QKV --> ATT --> WO --> AR1 --> NORM --> GU --> ACT --> WD --> AR2 --> OUT
+    subgraph MLP_BLK["MLP / SwiGLU 子层（1 次 All-Reduce）"]
+      direction LR
+      GU["W_gate / W_up<br/>Column Parallel"] --> ACT["本地 SiLU ⊙ Up"] --> WD["W_down<br/>Row Parallel"] --> AR2["All-Reduce #2"] --> OUT["Layer 输出<br/>[B, L, H]"]
+    end
+    AR1 --> NORM --> GU
 ```
 
 **GQA / MQA 的边界条件**：当 $N > H_{KV}$ 时（例如 $H_{KV} = 8$ 但需要跑 $\text{TP}=16$，或某些小模型 $H_{KV}=2$ 跑到 $\text{TP}=4/8$），KV Head 无法再整除切分。工程上通常采用 **KV Head 复制**（多张卡存同一份 KV Head，分别服务不同的 Q Head 组），代价是超出 $H_{KV}$ 后 KV Cache 显存不再继续缩减。
