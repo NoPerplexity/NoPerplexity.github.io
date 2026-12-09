@@ -92,7 +92,22 @@ flowchart TB
 - **带宽动态汇聚**：单卡对单卡通信时可把全部 18 条 Link（900 GB/s）集中打满给目标卡；8 卡同时 `All-to-All` 则由 4 颗芯片无阻塞交叉调度；
 - **硬件在网计算（NVLink SHARP）与超节点扩展**：交换机芯片内部直接硬件完成 `AllReduce` 求和与广播；将 NVSwitch 做成独立交换机托盘，即可进一步扩成 **GB200 NVL72** 整机柜超节点。
 
-### 2.3 纯 PCIe 机器 vs NVSwitch 机器 vs NVL72 超节点
+### 2.3 NVSwitch 怎么做 AllReduce？（NVLink SHARP / NVLS）
+
+传统 Ring AllReduce 把 NVSwitch 当“纯转发器”，每张 GPU 跑完 `Reduce-Scatter + All-Gather` 需收发各 $\approx 2M$ 数据（耗时 $T_{\text{Ring}} \approx \frac{2M}{B}$），还要占用 GPU SM 算力做加法。
+
+从 H100（NVSwitch 3）起，交换芯片内部集成了 **SHARP 硬件归约引擎（ALU 加法器 + 硬件多播）**，在 NCCL 中称为 **NVLS（NVLink SHARP）**，只需 **1 去 1 回** 两步：
+
+1. **并发上行 + 芯片内硬件归约**：8 张 GPU 同时把各自数据发进 NVSwitch（每卡仅发 $1 \times M$），交换芯片内部的硬件 ALU 直接在转发途中把 8 份对应元素相加：$y = x_0 + x_1 + \dots + x_7$；
+2. **硬件多播下行**：NVSwitch 的多播引擎将唯一的求和结果 $y$ 一次性复制 8 份广播回全部 GPU（每卡仅收 $1 \times M$）。
+
+借助全双工流水线（上行发下一块的同时下行收上一块结果），耗时直接腰斩至：
+$$T_{\text{NVLS}} \approx \frac{M}{B}$$
+有效带宽逼近传统 Ring 的 **2 倍**，跳数从 $2(N-1)$ 降为 **1 跳去 + 1 跳回**；配合 Hopper/Blackwell 新增的 `multimem` 多播内存指令，几乎不占用 GPU SM 算力，且 8 张卡收到同一份硬件求和副本，天然保证跨卡结果逐比特一致。
+
+> **5 条线与 4 条线不均会拖后腿吗？** 不会。数据并不是按 4 颗芯片 `1:1:1:1` 平分，而是由硬件按细粒度**条带化（Striping）轮询撒到全部 18 条物理 Link 上**——等价于按链路比例 **`5 : 4 : 4 : 5` 加权分摊**。以 18 MB Tensor 为例（每条 Link 单向 25 GB/s）：接 5 条线的 `NVSwitch 0/3`（125 GB/s）各扛 5 MB，接 4 条线的 `NVSwitch 1/2`（100 GB/s）各扛 4 MB，4 颗芯片耗时**同为 $40\ \mu\text{s}$**，分毫不差、同时完工。
+
+### 2.4 纯 PCIe 机器 vs NVSwitch 机器 vs NVL72 超节点
 
 - **纯 PCIe 机器（无 NVLink）**：没有 NVSwitch，GPU 之间被迫挤在 PCIe Switch 上互访。同 Switch 下可走 **GPUDirect P2P** 绕过 CPU 内存，但单向仅 64 GB/s；一旦跨 CPU Socket（NUMA 0 ↔ NUMA 1），流量还要走 CPU 间 UPI/xGMI 总线，延迟飙升、带宽腰斩，极不适合大 TP。
 - **NVLink + NVSwitch（DGX / HGX 标配）**：8 张 GPU 全互联无阻塞 + NVLink SHARP 硬件在网归约，是单机大 TP / SP / Ulysses 的黄金底座。
