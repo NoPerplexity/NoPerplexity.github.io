@@ -1,7 +1,7 @@
 'use strict';
 
 // Protect LaTeX math segments from Marked (which otherwise strips \\ and turns _ into <em>)
-// and inject KaTeX auto-render on post pages.
+// and inject KaTeX auto-render across pages (including homepage excerpts and posts).
 
 const MATH_PLACEHOLDER_PREFIX = 'HEXOKATEXMATHPLACEHOLDER';
 
@@ -69,7 +69,7 @@ hexo.extend.injector.register(
   () =>
     '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">' +
     '<style>.article-entry .katex-display{overflow-x:auto;overflow-y:hidden;padding:4px 0;margin:1.1em 0;}</style>',
-  'post'
+  'default'
 );
 
 hexo.extend.injector.register(
@@ -80,15 +80,17 @@ hexo.extend.injector.register(
     '<script>' +
     'document.addEventListener("DOMContentLoaded",function(){' +
     'function run(){if(typeof renderMathInElement!=="function")return;' +
-    'var el=document.querySelector(".article-entry")||document.body;' +
-    'renderMathInElement(el,{delimiters:[' +
+    'var entries=document.querySelectorAll(".article-entry");' +
+    'if(!entries.length)return;' +
+    'var opts={delimiters:[' +
     '{left:"$$",right:"$$",display:true},' +
     '{left:"$",right:"$",display:false},' +
     '{left:"\\\\[",right:"\\\\]",display:true},' +
     '{left:"\\\\(",right:"\\\\)",display:false}' +
-    '],throwOnError:false});}' +
+    '],throwOnError:false};' +
+    'for(var i=0;i<entries.length;i++){renderMathInElement(entries[i],opts);}}' +
     'if(typeof renderMathInElement==="function"){run();}else{window.addEventListener("load",run);}' +
     '});' +
     '</script>',
-  'post'
+  'default'
 );
