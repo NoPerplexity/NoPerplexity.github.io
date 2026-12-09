@@ -80,7 +80,7 @@ hexo.extend.injector.register(
     '<script>' +
     'document.addEventListener("DOMContentLoaded",function(){' +
     'function run(){if(typeof renderMathInElement!=="function")return;' +
-    'var entries=document.querySelectorAll(".article-entry");' +
+    'var entries=document.querySelectorAll(".article-entry, #post-toc");' +
     'if(!entries.length)return;' +
     'var opts={delimiters:[' +
     '{left:"$$",right:"$$",display:true},' +

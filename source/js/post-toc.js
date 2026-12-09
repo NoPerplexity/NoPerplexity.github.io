@@ -1,13 +1,30 @@
 (function () {
   'use strict';
 
-  function getCleanHeadingText(heading) {
+  function buildCleanHeadingFragment(heading) {
     var clone = heading.cloneNode(true);
     var anchors = clone.querySelectorAll('.headerlink');
     for (var i = 0; i < anchors.length; i++) {
       anchors[i].remove();
     }
-    return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+    var nestedLinks = clone.querySelectorAll('a');
+    for (var j = 0; j < nestedLinks.length; j++) {
+      var a = nestedLinks[j];
+      var parent = a.parentNode;
+      if (!parent) continue;
+      while (a.firstChild) {
+        parent.insertBefore(a.firstChild, a);
+      }
+      parent.removeChild(a);
+    }
+    var text = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!text) return null;
+
+    var frag = document.createDocumentFragment();
+    while (clone.firstChild) {
+      frag.appendChild(clone.firstChild);
+    }
+    return frag;
   }
 
   function ensureHeadingIds(headings) {
@@ -88,8 +105,8 @@
 
     for (var i = 0; i < headings.length; i++) {
       var heading = headings[i];
-      var text = getCleanHeadingText(heading);
-      if (!text) continue;
+      var fragment = buildCleanHeadingFragment(heading);
+      if (!fragment) continue;
 
       var item = document.createElement('li');
       item.className = 'post-toc-item ' + (heading.tagName.toLowerCase() === 'h3' ? 'is-h3' : 'is-h2');
@@ -97,7 +114,7 @@
       var link = document.createElement('a');
       link.className = 'post-toc-link';
       link.href = '#' + encodeURIComponent(heading.id);
-      link.textContent = text;
+      link.appendChild(fragment);
       link.dataset.targetId = heading.id;
 
       (function (targetHeading) {
