@@ -63,12 +63,39 @@ flowchart TB
     PCIESW <-->|"控制指令 / 权重加载"| CPU["CPU / 主机 DRAM / NVMe SSD"]
 ```
 
-### 2.2 纯 PCIe 机器 vs NVSwitch 机器 vs NVL72 超节点
+### 2.2 无 NVSwitch 时 NVLink 怎么连？有了 NVSwitch 怎么连？
+
+先看历代 NVIDIA 旗舰 GPU 的单卡 NVLink 物理接口数演进（受限于芯片边缘高速 SerDes 面积、引脚与功耗预算）：
+
+| 架构 / GPU | 工艺 | 每卡 NVLink 条数 | 单条双向带宽 | 单卡总双向带宽 |
+| --- | --- | --- | --- | --- |
+| P100（NVLink 1.0） | 16nm | **4 条** | 40 GB/s | 160 GB/s |
+| V100（NVLink 2.0） | 12nm | **6 条** | 50 GB/s | 300 GB/s |
+| A100（NVLink 3.0） | 7nm | **12 条** | 50 GB/s | 600 GB/s |
+| H100（NVLink 4.0） | 4nm | **18 条** | 50 GB/s | 900 GB/s |
+| B200（NVLink 5.0） | 4nm | **18 条** | **100 GB/s** | 1800 GB/s |
+
+#### ① 没有 NVSwitch：GPU ↔ GPU 点对点拉死线（以 DGX-1 8×V100 为例）
+
+没有 NVSwitch 时，每张 GPU 引出的 NVLink 通道只能**直接连向另一张 GPU**（2 卡工作站常见顶部扣一个 **NVLink Bridge** 桥接器；4 卡可两两全互联）。但到了 **8×V100（DGX-1）**，8 卡两两全互联至少需要每卡 7 条线，而 V100 物理上只有 **6 条**——线根本不够，只能做成 **Hybrid Cube-Mesh（混合立方网格）**：
+
+- 每张卡固定只连 **4 个邻居**（同 4 卡组的 3 张卡 + 对面 4 卡组的 1 张对应卡）。6 条线分给 4 个邻居，按鸽巢原理必然分配成 **2 个 `NV2`（各 2 条，100 GB/s）+ 2 个 `NV1`（各 1 条，50 GB/s）**（$2+2+1+1=6$）；
+- 不强行连 6 个邻居，是为了规避主板高频差分线长距离交叉布线瓶颈、加粗跨组过桥带宽，并让整机刚好拆出 **3 条互不重叠的 8 卡并行 Ring** 吃满 Ring AllReduce；
+- 以真实 `nvidia-smi topo -m` 中的 **`GPU 0`** 为例，其 6 条 NVLink 分别连向：`GPU 1 (NV1)`、`GPU 2 (NV2)`、`GPU 3 (NV1)`、`GPU 7 (NV2)`；而与对面组的 **`GPU 4 / 5 / 6` 为 0 条直连（显示 `SYS`）**，点对点互访只能退化走慢 10 倍的 PCIe + CPU 总线，或由 NCCL 借道做 2 跳中转。
+
+#### ② 有了 NVSwitch：星型全互联无阻塞交换（以 DGX H100 为例）
+
+有了 NVSwitch 后，**GPU 不再直接连任何其他 GPU**——以 8×H100 为例，每张卡的全部 **18 条 NVLink 4 通道**均匀分成 4 束，**全部插进主板上的 4 颗 NVSwitch 3 芯片**：
+
+1. **任意两卡 1 跳等距直达**：彻底消灭 `SYS` 和不对称跳数；
+2. **带宽动态汇聚**：单卡对单卡通信时，可把全部 18 条 Link（900 GB/s）集中打满给目标卡；8 卡同时 `All-to-All` 则由 4 颗 NVSwitch 无阻塞交叉调度；
+3. **硬件在网计算（NVLink SHARP）**：交换机芯片内部直接硬件完成 `AllReduce` 求和与广播；
+4. **可跨机扩展**：把 NVSwitch 做成独立交换机托盘，即可扩成 **GB200 NVL72** 整机柜超节点。
+
+### 2.3 纯 PCIe 机器 vs NVSwitch 机器 vs NVL72 超节点
 
 - **纯 PCIe 机器（无 NVLink）**：没有 NVSwitch，GPU 之间被迫挤在 PCIe Switch 上互访。同 Switch 下可走 **GPUDirect P2P** 绕过 CPU 内存，但单向仅 64 GB/s；一旦跨 CPU Socket（NUMA 0 ↔ NUMA 1），流量还要走 CPU 间 UPI/xGMI 总线，延迟飙升、带宽腰斩，极不适合大 TP。
-- **NVLink + NVSwitch（DGX / HGX 标配）**：
-  - **全互联无阻塞（Non-blocking）**：8 张 GPU 任意两两全速直连，跑 `All-to-All` 不会在树根堵车。
-  - **硬件在网计算（NVLink SHARP / NVLS）**：从 Hopper（H100）起，NVSwitch 芯片内部自带算术单元。做 `AllReduce` 时，8 张卡直接把数据发给 NVSwitch，**交换机在转发途中硬件求和后再广播回去**——省去 GPU SM 算力，且有效吞吐翻倍。
+- **NVLink + NVSwitch（DGX / HGX 标配）**：8 张 GPU 全互联无阻塞 + NVLink SHARP 硬件在网归约，是单机大 TP / SP / Ulysses 的黄金底座。
 - **Scale-Up 边界外扩（GB200 NVL72 超节点）**：把 NVSwitch 从“单机 8 卡”扩成“**整机柜 18 台刀片 × 4 卡 = 72 卡**”，跨刀片走高密度铜缆背板直连 NVLink Switch。原本必须跨机走 RDMA 的大 EP 和 PD 传 KV，在 72 卡域内全部降维成 1.8 TB/s 级别的机内直访。
 
 ---
