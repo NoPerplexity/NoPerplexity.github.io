@@ -38,6 +38,31 @@ TP 切 Attention 时，最小不可分割单元是 **1 个完整的 KV Head**（
 
 **CP 换了一个维度破局**：哪怕全模型只有 1 个 KV Head，只要序列有 128K~1M 个 Token，CP 照样可以把这批 Token 的 KV 均分给 8、16 甚至 64 张卡，同时把 $O(L^2)$ 的 Prefill 计算摊薄到多卡上大幅降低 TTFT。
 
+### 1.2 SP 和 CP 有什么区别？为什么还需要 SP？
+
+两者虽然都在切「序列长度 $L$」，但切分范围和目的完全不同：
+
+| 维度 | Megatron SP（Sequence Parallel） | CP（Context Parallel） |
+| --- | --- | --- |
+| **切分范围** | **只切** Norm / Residual 等非 TP 区域 | **全层切**（含 Attention、KV Cache、MLP） |
+| **KV Cache 按序列切吗？** | **不切**（靠 TP 按 Head 切） | **切**（按序列长度 $L$ 均分） |
+| **能否单独使用？** | **不能**，必须依附于 TP 存在 | **可以**，独立维度（也可与 TP 叠加） |
+| **核心通信** | 把 TP 的 `All-Reduce` 拆成 `RS + AG` | Ring P2P 或 Ulysses `All-to-All` |
+| **解决的痛点** | 消除 TP 区域外的激活与计算冗余 | 突破 128K~1M 超长序列 KV 显存墙与 $O(L^2)$ 延迟 |
+
+- **为什么需要 SP？** 在纯 TP 下，Attention 出口做完 `All-Reduce` 后，$N$ 张卡拿着完全相同的完整激活，紧接着各自重复计算并存储 $N$ 份一模一样的 RMSNorm / Residual。SP 利用 $\text{All-Reduce} \equiv \text{Reduce-Scatter} + \text{All-Gather}$，**一字节通信都不多花**，把原本连在一起的通信从中间掰开，在两步之间按序列切分执行 Norm/Residual，白省 $N$ 倍激活显存与逐 Token 算力（推理中常用于长序列 Prefill、Async TP 重叠以及 TP Attention 衔接 EP；小 Batch Decode 则因同步延迟通常关闭 SP）。
+- **行业命名说明**：早期 DeepSpeed Ulysses 论文也曾将自己称为 Sequence Parallelism；后来 Megatron-Core 逐步统一了术语——**SP** 特指依附于 TP 的非矩阵区序列切分，**CP** 特指包含 Attention 与 KV Cache 在内的全层序列切分。
+
+### 1.3 SP 和 CP 可以同时开吗？
+
+**可以，而且在超长上下文多机部署里经常同时开。** 两者切的是两层嵌套的序列粒度：
+
+以 **16 张卡（$\text{CP}=4 \times \text{TP}=4$）、序列长度 $L = 160\text{K}$** 为例（分为 4 个 4 卡 TP 组）：
+1. **外层 $\text{CP}=4$（跨组切序列）**：把 `160K` 切成 4 大段，每个 4 卡组负责 **`40K` Token**，组间通过 CP（如 ZigZag Ring Attention）绕环传 KV；
+2. **内层 $\text{TP}=4 + \text{SP}$（组内再切一层）**：进入 Attention / MLP 时，组内 4 张卡按权重合力计算本组的 `40K`；走到 Norm / Residual 夹缝时，SP 通过 `Reduce-Scatter` 将这 `40K` 再切 4 份，每张卡只处理 **`10K` Token**（$160\text{K} / 16$），进下一层前再在组内 `All-Gather` 拼回本组的 `40K`。
+
+> 仅在未开启 TP（$\text{TP}=1$，无 SP 可依附）或小 Batch Decode（避免多余同步开销）时，才会单开 CP 而不开 SP。
+
 ---
 
 ## 2. Ring Attention：$Q$ 不动，KV 绕环传递
