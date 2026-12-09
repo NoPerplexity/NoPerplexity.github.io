@@ -178,7 +178,7 @@ ncclResult_t ncclAllGather(
 
 ### 3.3 为什么拆成 `Reduce-Scatter + All-Gather` 不增加通信量？
 
-从数学语义和 Ring 通信量看：
+从数学语义和 Ring 通信量看，一次 `All-Reduce` 本来就由「前半步 Reduce-Scatter + 后半步 All-Gather」两阶段组成：
 
 $$
 \text{All-Reduce}\;\equiv\;\text{Reduce-Scatter} + \text{All-Gather}
@@ -187,6 +187,8 @@ $$
 $$
 \underbrace{\frac{N-1}{N} S}_{\text{Reduce-Scatter}} + \underbrace{\frac{N-1}{N} S}_{\text{All-Gather}} = \underbrace{\frac{2(N-1)}{N} S}_{\text{All-Reduce}}
 $$
+
+手动拆分并不是“多做一次通信”，而是把原本连在一起的两个半步从中间掰开，往中间塞进逐 Token 计算——这就是 **TP + Sequence Parallel（SP）** 的核心技巧：
 
 ```mermaid
 flowchart LR
@@ -198,7 +200,25 @@ flowchart LR
     I --> RS --> SP --> AG --> O
 ```
 
-这就是 **TP + Sequence Parallel（SP）** 的核心技巧：**总通信字节数与单次 All-Reduce 完全相同**，但把夹在中间的 `RMSNorm / LayerNorm / Residual Add / Dropout` 放到 Reduce-Scatter 之后执行，让这些逐点算子的计算量与激活显存直接按 $1/N$ 切分到各卡，避免 $N$ 张卡重复算同一份 Norm。
+**用具体例子对比一下张量形状**：看 Transformer 层里 **Attention 输出投影 $W_O \to$ RMSNorm / Residual $\to$ FFN 入口** 这一段，假设 **4 卡 TP、序列长度 4 个 Token（`t0, t1, t2, t3`）、隐藏维度 $H = 4096$**，完整张量大小为 $S$：
+
+- **做法 A：纯 TP（直接做 1 次 `All-Reduce`）**
+  1. $W_O$ 算完后，4 张卡各有 `[4, 4096]` 的局部部分和；
+  2. 执行 1 次 `All-Reduce`（单卡传 $\frac{6}{4}S$）$\to$ 4 张卡都拿到了**完全相同**的 `[4, 4096]`；
+  3. 执行 RMSNorm / Residual / Dropout：4 张卡把一模一样的 4 个 Token 各自重复算一遍、重复存 4 份激活，白白浪费 $4\times$ 激活显存与算力；
+  4. 进入下一层 FFN（Column Parallel 需要完整 `[4, 4096]`）。
+
+- **做法 B：TP + SP（拆成 `Reduce-Scatter` $\to$ 中间计算 $\to$ `All-Gather`）**
+  1. $W_O$ 算完后，4 张卡同样各有 `[4, 4096]` 的局部部分和；
+  2. 先只做前半步 **`Reduce-Scatter`**（沿序列维切分，单卡传 $\frac{3}{4}S$）：
+     - GPU 0 只拿到 `t0` 的最终求和结果：`[1, 4096]`
+     - GPU 1 只拿到 `t1` 的最终求和结果：`[1, 4096]`
+     - GPU 2 只拿到 `t2` 的最终求和结果：`[1, 4096]`
+     - GPU 3 只拿到 `t3` 的最终求和结果：`[1, 4096]`
+  3. **趁着每张卡只拿着 $1/4$ 个序列，立刻执行 RMSNorm / Residual / Dropout**：这些算子只在每个 Token 内部的 4096 维上独立运算、Token 之间互不依赖，4 张卡各算各的 1 个 Token——**零重复计算，激活显存直接降为 $1/4$**；
+  4. 准备进入下一层 FFN（需要全部 4 个 Token），再补上后半步 **`All-Gather`**（单卡传 $\frac{3}{4}S$），把 4 张卡算完 Norm 的 `[1, 4096]` 重新拼回完整的 `[4, 4096]`。
+
+对比总账：做法 B 的总通信量是 $\frac{3}{4}S + \frac{3}{4}S = \frac{6}{4}S$，**与单次 `All-Reduce` 一字节不差**，却把中间逐 Token 算子的重复计算和激活显存白省掉了 $N$ 倍。
 
 > 注意：在内部实现上，`ncclAllReduce` 并非简单调用两个公开 API，且由于浮点加法的非结合性，分步 `Reduce-Scatter + All-Gather` 与单次 `All-Reduce` 可能存在微小舍入差异。
 
