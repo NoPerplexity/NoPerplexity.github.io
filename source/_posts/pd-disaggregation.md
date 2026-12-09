@@ -172,7 +172,7 @@ PD 分离对跨机带宽与延迟极其敏感，不能跑在普通 TCP/IP 以太
 - **InfiniBand（IB）**：原生硬件无损 RDMA，延迟最低、开箱即用，但成本更高。
 - **NVLink 超节点（如 GB200 NVL72）**：72 卡域内跨刀片机直接走 NVLink Switch（单卡 1.8 TB/s 双向带宽）搬运 KV，几乎零感知开销。
 
-> 关于机内互联（PCIe / NVLink / NVSwitch）与跨机网络（IB / RoCEv2 / 拓扑与拥塞控制）的底层细节，将在后续独立文章中专门展开。
+> 关于机内互联（PCIe Switch / NVLink / NVSwitch）与跨机网络（NIC / GPUDirect RDMA / IB vs RoCEv2 / Rail-Optimized 拓扑）的底层细节，详见《[GPU 集群机内与跨机通信底座](/2026/12/09/gpu-interconnect-networking/)》。
 
 ---
 

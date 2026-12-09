@@ -1,0 +1,159 @@
+---
+title: "GPU 集群机内与跨机通信底座：PCIe、NVLink/NVSwitch、GPUDirect RDMA、IB/RoCEv2 与 Rail-Optimized 拓扑"
+date: 2026-12-09 17:00:00
+tags:
+  - GPU
+  - NVLink
+  - PCIe
+  - RDMA
+  - InfiniBand
+  - RoCEv2
+  - Distributed Inference
+categories:
+  - Distributed Inference
+  - GPU Kernel
+---
+
+在大模型分布式推理中，为什么 **TP / SP / Ulysses** 通常要锁在单机内，而 **EP / Ring CP / PD 分离传 KV** 才适合跨机？所有上层并行策略的取舍，本质上都受制于底层硬件的**机内（Scale-Up）与跨机（Scale-Out）互联架构**。
+
+本文从硬件物理链路出发，按「**全景带宽阶梯 → 机内 PCIe Switch vs NVSwitch → NIC 与 GPUDirect RDMA → 跨机 IB vs RoCEv2 拥塞控制 → 集群 Rail-Optimized 拓扑与 PXN**」五个维度，彻底理清万卡 GPU 集群的通信底座。
+
+<!-- more -->
+
+> 本文与《[NCCL 常用 Collective API](/2026/12/09/nccl-collective-api/)》、《[Tensor Parallelism](/2026/12/09/tensor-parallelism/)》、《[Expert Parallelism](/2026/12/09/expert-parallelism/)》、《[Context Parallelism](/2026/12/09/context-parallelism/)》及《[PD 分离](/2026/12/09/pd-disaggregation/)》配套阅读，构成从硬件互联到并行调度的完整知识链路。
+
+---
+
+## 1. 全景带宽阶梯：为什么 TP 锁机内、EP/PD 才跨机？
+
+以主流 H100 / B200 集群为例，把各层级的**单卡带宽**排成一列（注意区分**双向总带宽**与**单向有效带宽**，厂商宣传规格常标双向）：
+
+| 层级 | 互联技术 | 单卡双向带宽 | 单卡单向带宽 | 典型延迟 | 适配的并行维度 |
+| --- | --- | --- | --- | --- | --- |
+| **片内显存** | HBM3 / HBM3e | 3.35 ~ 8 TB/s | — | ~百 ns | 单卡计算 / FlashAttention |
+| **机内（Scale-Up）** | NVLink 4 (H100) / NVLink 5 (B200) | 900 / 1800 GB/s | 450 / 900 GB/s | ~1–2 μs | **TP / SP / Ulysses CP** |
+| **机内主板总线** | PCIe Gen5 x16 | 128 GB/s | 64 GB/s | ~1–2 μs | GPU ↔ CPU / GPU ↔ NIC |
+| **跨机（Scale-Out）** | 400G / 800G IB 或 RoCEv2 | 100 / 200 GB/s | 50 / 100 GB/s | ~2–5 μs | **EP / Ring CP / PD 传 KV / DP** |
+
+核心物理规律非常直白：**机内 NVLink 比跨机单卡 RDMA 快 9~18 倍**。因此工业界部署永远遵循同一条铁律——**高频、细粒度同步（TP / Ulysses）锁死在机内 NVLink 域；大块可与计算重叠或稀疏路由的通信（Ring CP / EP / PD 传 KV）才跨机走 RDMA**。
+
+---
+
+## 2. 机内互联（Scale-Up）：PCIe Switch vs NVSwitch
+
+### 2.1 PCIe Switch 和 NVSwitch 是同一个东西吗？
+
+**不是。它们是主板上两套完全独立的硬件交换芯片，走不同的物理线路，干完全不同的活。** 一台标准的 8 卡 H100 / H200（HGX）服务器主板上，**同时装着这两套芯片**：
+
+| 对比维度 | NVSwitch | PCIe Switch |
+| --- | --- | --- |
+| **通信协议** | NVIDIA 专有 **NVLink** | 行业通用 **PCIe**（如 PCIe Gen5 x16） |
+| **连接对象** | **只连 GPU**（8 卡全互联，不连 CPU/网卡/硬盘） | **连 GPU + NIC 网卡 + NVMe SSD + CPU** |
+| **单卡双向带宽** | **900 GB/s**（H100）/ **1800 GB/s**（B200） | **128 GB/s**（PCIe Gen5 x16，单向 64 GB/s） |
+| **核心分工** | 机内 GPU 之间高速集合通信（TP / SP / Ulysses / SHARP） | GPU 连向外界：GPUDirect RDMA 进出网卡、CPU 下发 CUDA 指令、加载权重 |
+
+从单张 `GPU 0` 的视角看，它同时连着“机内专属高铁（NVSwitch）”与“对外通用立交桥（PCIe Switch）”两条通道：
+
+```mermaid
+flowchart TB
+    OTHERS["机内其他 GPU 1 ~ 7"] <-->|"NVLink 4/5<br/>900~1800 GB/s 双向"| NVSW["NVSwitch 芯片<br/>（只连 GPU · 全互联无阻塞）"]
+    NVSW <-->|"机内 GPU 专属高铁"| GPU0["GPU 0"]
+    GPU0 <-->|"PCIe Gen5 x16<br/>128 GB/s 双向"| PCIESW["PCIe Switch 芯片<br/>（对外通用立交桥）"]
+    PCIESW <-->|"GPUDirect RDMA<br/>零拷贝直达网卡"| NIC0["NIC 0（400G/800G 网卡）<br/>连向跨机 Leaf 交换机"]
+    PCIESW <-->|"控制指令 / 权重加载"| CPU["CPU / 主机 DRAM / NVMe SSD"]
+```
+
+### 2.2 纯 PCIe 机器 vs NVSwitch 机器 vs NVL72 超节点
+
+- **纯 PCIe 机器（无 NVLink）**：没有 NVSwitch，GPU 之间被迫挤在 PCIe Switch 上互访。同 Switch 下可走 **GPUDirect P2P** 绕过 CPU 内存，但单向仅 64 GB/s；一旦跨 CPU Socket（NUMA 0 ↔ NUMA 1），流量还要走 CPU 间 UPI/xGMI 总线，延迟飙升、带宽腰斩，极不适合大 TP。
+- **NVLink + NVSwitch（DGX / HGX 标配）**：
+  - **全互联无阻塞（Non-blocking）**：8 张 GPU 任意两两全速直连，跑 `All-to-All` 不会在树根堵车。
+  - **硬件在网计算（NVLink SHARP / NVLS）**：从 Hopper（H100）起，NVSwitch 芯片内部自带算术单元。做 `AllReduce` 时，8 张卡直接把数据发给 NVSwitch，**交换机在转发途中硬件求和后再广播回去**——省去 GPU SM 算力，且有效吞吐翻倍。
+- **Scale-Up 边界外扩（GB200 NVL72 超节点）**：把 NVSwitch 从“单机 8 卡”扩成“**整机柜 18 台刀片 × 4 卡 = 72 卡**”，跨刀片走高密度铜缆背板直连 NVLink Switch。原本必须跨机走 RDMA 的大 EP 和 PD 传 KV，在 72 卡域内全部降维成 1.8 TB/s 级别的机内直访。
+
+---
+
+## 3. 机内到跨机的关键一跳：NIC、1:1 绑卡与 GPUDirect RDMA
+
+### 3.1 NIC 是什么？为什么 8 卡机要配 8 张高速网卡？
+
+**NIC（Network Interface Card）**即网卡。在 AI GPU 服务器里，通常指的是插在 PCIe 插槽上的**高速 RDMA 网卡**（例如 NVIDIA **ConnectX-7 400G**、**ConnectX-8 800G**，在 IB 体系中也称 **HCA**，Host Channel Adapter）。它一头接主板 PCIe Switch，另一头插光模块与光纤连向机柜顶部的交换机。
+
+一台 8 卡 H100/H200 服务器通常部署**物理隔离的两类网卡**：
+1. **8 张高速计算 NIC（400G/800G）**：与 8 张 GPU **1:1 绑定**（每张 GPU 和其专属 NIC 挂在**同一颗 PCIe Switch** 下），专跑 AllReduce、EP All-to-All、PD 传 KV 等大模型通信，整机提供 **8 × 50 GB/s = 400 GB/s（3.2 Tbps）** 的跨机单向吞吐；
+2. **1~2 张普通管理/存储 NIC（25G/100G）**：专跑 SSH、监控日志、拉取镜像与权重，不与计算网抢带宽。
+
+### 3.2 普通 TCP/IP vs GPUDirect RDMA
+
+如果走传统 TCP/IP，数据必须经过操作系统内核协议栈与 CPU 内存多次拷贝；而 **GPUDirect RDMA** 让网卡芯片硬件卸载协议栈，数据直接穿过 PCIe Switch 在 GPU HBM 与 NIC 之间直达，**全程零拷贝、绕过双方 CPU 和操作系统内核**：
+
+```mermaid
+flowchart LR
+    subgraph TCP["❌ 普通 TCP/IP（拷贝地狱 · CPU 先打满）"]
+        direction LR
+        TG1["GPU HBM"] --> TM["CPU DRAM"] --> TK["OS 内核 Socket"] --> TN["NIC"]
+    end
+    subgraph GDR["✅ GPUDirect RDMA（零拷贝 · 微秒级）"]
+        direction LR
+        GG1["P-GPU HBM"] --> GP["PCIe Switch"] --> GN1["P-NIC"] --> SW["IB / RoCEv2 交换机"] --> GN2["D-NIC"] --> GG2["D-GPU HBM"]
+    end
+```
+
+---
+
+## 4. 跨机互联（Scale-Out）：InfiniBand vs 高速以太网 RoCEv2
+
+跨机高速 RDMA（支持双边 `Send/Recv` 与不惊动对端 CPU 的单边 `RDMA Write / Read`）主要有两大路线：
+
+| 对比维度 | InfiniBand（IB） | 高速以太网 + RoCEv2 |
+| --- | --- | --- |
+| **技术本质** | 专用 HPC/AI 网络（NVIDIA Quantum 系列） | 将 RDMA 封装进 UDP/IP，跑在以太网交换机上 |
+| **无损流控机制** | **原生硬件 Credit 流控**（对端无缓冲则不发，绝不丢包） | 以太网天生允许丢包，需用 **PFC + ECN/DCQCN** 改造无损 |
+| **在网计算** | 原生支持 **IB SHARP**（跨机交换机硬件 AllReduce） | 较弱或依赖特定增强方案 |
+| **成本与生态** | 成本高、厂商锁定强 | 性价比高、开放生态（云厂商与国内大厂主力） |
+
+### 4.1 RoCEv2 在 AI 集群里的两大死穴与现代解法
+
+传统以太网面向的是互联网“成千上万条短小 TCP 流”，搬到 AI 集群跑 RoCEv2 会暴露两大死穴：
+
+1. **ECMP 哈希碰撞（大象流堵车）**：AI 通信流数量极少，但每条都是几十 GB/s 的**大象流（Elephant Flows）**。传统 ECMP 按五元组哈希把整条流绑死在一条物理链路上，两条大流一旦哈希撞车，一条链路 100% 堵死丢包，相邻链路却完全空闲。
+2. **Incast 拥塞 & Go-Back-N 重传灾难**：典型如 EP `All-to-All` 或 PD 分离 `TP8 → TP1` 的多打一流量，瞬间打满交换机缓存。早期 RoCEv2 丢 1 个包要触发 Go-Back-N 重传后面一整串，吞吐断崖式暴跌；若单纯依赖 PFC 暂停帧硬拦，调优不当又极易引发“Pause 帧级联扩散（死锁）”。
+
+**现代 AI 以太网的破局方案**（如 **NVIDIA Spectrum-X**、**AWS EFA SRD**、**Ultra Ethernet UEC**）：
+- **Packet Spraying（逐包多路径喷洒）**：不再把一条流固定在单一路径，而是把每个数据包均匀喷洒到所有可用 Spine 链路上，彻底消灭 ECMP 碰撞；
+- **网卡硬件乱序重组 + 选择性重传（SACK）**：接收端 NIC 硬件自动重排乱序到达的数据包，并仅重传丢失的单个包，把以太网跑出逼近 IB 的高吞吐与稳定性。
+
+---
+
+## 5. 集群组网拓扑：Rail-Optimized（轨道优化）与 PXN
+
+万卡 AI 集群很少直接照搬传统互联网数据中心的普通 Leaf-Spine Fat-Tree，而是普遍采用 **Rail-Optimized（按卡号分轨）** 拓扑：
+
+- 所有服务器的 **GPU 0 + NIC 0** 统一接入 **Rail 0 Leaf 交换机**；
+- 所有服务器的 **GPU 1 + NIC 1** 统一接入 **Rail 1 Leaf 交换机**；
+- 以此类推（8 卡机分为 Rail 0 ~ Rail 7 共 8 条独立轨道），每台 Leaf 交换机下挂 32~64 台机器的同号卡。
+
+### 5.1 为什么 Rail-Optimized 能大幅提速？
+
+1. **同号卡跨机 1 跳直达**：跨机 DP `AllReduce`、跨机 `Ring CP` 中，80% 以上的流量发生在**同号卡之间**（节点 A 的 `GPU 0` ↔ 节点 B 的 `GPU 0`）。它们连在同一台 Rail Leaf 交换机下，**1 跳直达、根本不经上层 Spine**，延迟最低且省下巨量 Spine 带宽。
+2. **跨号卡通信的绝杀优化——NCCL PXN（PCIe × NVLink）**：
+   在 EP `All-to-All` 或 PD 异构传输中，常出现跨号卡通信（如节点 A 的 `GPU 0` → 节点 B 的 `GPU 3`）。如果直接发网，数据包必须从 Rail 0 Leaf 爬上 Spine 再下到 Rail 3 Leaf（3 跳且易引发 Spine 拥塞）。
+   **PXN** 换了一条更聪明的路：先走 **900 GB/s 机内 NVLink** 把数据转给本机的 `GPU 3`，再从本机 `NIC 3` 走 **Rail 3 Leaf 1 跳直达**节点 B 的 `GPU 3`！
+
+```mermaid
+flowchart LR
+    A0["节点 A · GPU 0"] -->|"1. 机内 NVLink 转发<br/>（900 GB/s · 极低开销）"| A3["节点 A · GPU 3"]
+    A3 -->|"2. PCIe Switch"| AN3["节点 A · NIC 3"]
+    AN3 -->|"3. Rail 3 Leaf 交换机<br/>（1 跳直达 · 免上 Spine）"| BN3["节点 B · NIC 3"]
+    BN3 --> B3["节点 B · GPU 3"]
+```
+
+---
+
+## 小结
+
+把底层硬件互联与前面五篇并行/架构文章对应起来，整张大模型分布式推理拼图就彻底闭合了：
+
+1. **机内（NVLink / NVSwitch，900~1800 GB/s）**：只连 GPU、全互联无阻塞且支持硬件 SHARP，是 **TP、SP、Ulysses CP** 与 **PXN 转发**的物理底座；NVL72 超节点进一步把这一高带宽域外扩到了 72 卡。
+2. **出海口（PCIe Switch + 1:1 高速 NIC）**：与 NVSwitch 完全独立，通过 **GPUDirect RDMA** 实现显存到网卡的零拷贝直达，彻底绕过 CPU 瓶颈。
+3. **跨机（IB / RoCEv2 + Rail-Optimized 拓扑）**：单卡 50~100 GB/s，借助 **Credit / Packet Spraying + 硬件乱序重组** 抗住 Incast，配合 **Rail-Optimized + PXN** 让同号与跨号流量都能高效跑通 **EP、Ring CP 与 PD 分离 KV 传输**。
