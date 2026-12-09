@@ -126,7 +126,7 @@ $$T_{\text{NVLS}} \approx \frac{M}{B}$$
 
 ### 3.1 NIC 是什么？为什么 8 卡机要配 8 张高速网卡？
 
-**NIC（Network Interface Card）**即网卡。在 AI GPU 服务器里，通常指的是插在 PCIe 插槽上的**高速 RDMA 网卡**（例如 NVIDIA **ConnectX-7 400G**、**ConnectX-8 800G**，在 IB 体系中也称 **HCA**，Host Channel Adapter）。它一头接主板 PCIe Switch，另一头插光模块与光纤连向机柜顶部的交换机。
+**NIC（Network Interface Card）** 即网卡。在 AI GPU 服务器里，通常指的是插在 PCIe 插槽上的**高速 RDMA 网卡**（例如 NVIDIA **ConnectX-7 400G**、**ConnectX-8 800G**，在 IB 体系中也称 **HCA**，Host Channel Adapter）。它一头接主板 PCIe Switch，另一头插光模块与光纤连向机柜顶部的交换机。
 
 一台 8 卡 H100/H200 服务器通常部署**物理隔离的两类网卡**：
 1. **8 张高速计算 NIC（400G/800G）**：与 8 张 GPU **1:1 绑定**（每张 GPU 和其专属 NIC 挂在**同一颗 PCIe Switch** 下），专跑 AllReduce、EP All-to-All、PD 传 KV 等大模型通信，整机提供 **8 × 50 GB/s = 400 GB/s（3.2 Tbps）** 的跨机单向吞吐；
