@@ -57,7 +57,7 @@ hexo.extend.injector.register(
   'head_end',
   () =>
     '<style>' +
-    '.article-entry .mermaid-wrap{margin:1.25em 0;padding:12px 8px;overflow-x:auto;text-align:center;background:#fafafa;border:1px solid #e6e6e6;border-radius:3px;}' +
+    '.article-entry .mermaid-wrap{margin:1.25em 0;padding:16px 12px;overflow-x:auto;text-align:center;background:#fafafa;border:1px solid #e6e6e6;border-radius:3px;}' +
     '.article-entry .mermaid-wrap pre.mermaid{margin:0;padding:0;background:transparent;border:none;font-family:inherit;line-height:1.4;}' +
     '.article-entry .mermaid-wrap svg{max-width:100%;height:auto;}' +
     '</style>',
@@ -75,7 +75,7 @@ hexo.extend.injector.register(
     's.crossOrigin="anonymous";' +
     's.onload=function(){' +
     'if(!window.mermaid)return;' +
-    'mermaid.initialize({startOnLoad:false,theme:"neutral",securityLevel:"loose",flowchart:{htmlLabels:true,curve:"basis"}});' +
+    'mermaid.initialize({startOnLoad:false,theme:"neutral",securityLevel:"loose",themeVariables:{fontSize:"14px",fontFamily:"-apple-system, BlinkMacSystemFont, \'Segoe UI\', \'PingFang SC\', \'Hiragino Sans GB\', \'Microsoft YaHei\', sans-serif"},flowchart:{htmlLabels:true,curve:"basis",padding:16,nodeSpacing:40,rankSpacing:48},sequence:{mirrorActors:false,messageMargin:36,boxMargin:12}});' +
     'mermaid.run({querySelector:".mermaid"});' +
     '};' +
     'document.body.appendChild(s);' +

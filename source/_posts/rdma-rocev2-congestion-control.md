@@ -55,12 +55,20 @@ categories:
 在正式传输前，服务器 B 需先调用 `socket()`、`bind()`、`listen()` 监听端口；发送机 A 调用 `socket()` 与 `connect()`，经三次握手（`SYN` → `SYN+ACK` → `ACK`）后，B 通过 `accept()` 拿到已连接套接字。随后 4 KB 数据的完整交付路径如下：
 
 ```mermaid
-flowchart LR
-    AApp["A 应用缓冲区<br/>（4 KB 源数据）"] -->|"1. send() 拷贝进内核"| AKern["A 内核发送缓冲区<br/>（CPU 跑 TCP 分段编号）"]
-    AKern -->|"2. 本地 DMA 读"| ANIC["A 网卡"]
-    ANIC -->|"3. 以太网帧经交换机<br/>（按 MAC 转发）"| BNIC["B 网卡"]
-    BNIC -->|"4. 本地 DMA 写"| BKern["B 内核接收队列<br/>（CPU 解析协议/排序/回 ACK）"]
-    BKern -->|"5. recv() 拷贝回用户态<br/>（可能需多次读满 4096B）"| BApp["B 应用缓冲区"]
+flowchart TB
+    subgraph HostA["发送机 A"]
+        direction LR
+        AApp["A 应用缓冲区<br/>4 KB 源数据"] -->|"1. send() 拷贝"| AKern["A 内核发送缓冲<br/>CPU 跑 TCP 分段"]
+        AKern -->|"2. 本地 DMA 读"| ANIC["A 网卡"]
+    end
+
+    subgraph HostB["接收机 B"]
+        direction LR
+        BNIC["B 网卡"] -->|"4. 本地 DMA 写"| BKern["B 内核接收队列<br/>TCP 排序与 ACK"]
+        BKern -->|"5. recv() 拷贝<br/>读满 4096 B"| BApp["B 应用缓冲区"]
+    end
+
+    HostA -->|"3. 以太网帧经交换机（按 MAC 转发）"| HostB
 ```
 
 沿途可以看到传统 TCP 无法绕开的四个硬开销：
@@ -111,16 +119,16 @@ sequenceDiagram
     participant BMem as 主机 B 内存 MR
 
     Note over AApp,BMem: 阶段 1：准备 MR 与 QP（控制面提前完成）
-    BMem-->>AApp: 注册目标区 MR（允许远程写），带外通道发送目标 VA 与 rkey
+    BMem-->>AApp: 注册目标区 MR（允许远程写）<br/>带外通道发送目标 VA 与 rkey
     Note over AApp,ANIC: 阶段 2：A 下发任务
-    AApp->>ANIC: ibv_post_send() 提交 WR（源 VA, lkey, 4 KB, 目标 VA, rkey）入 SQ 成 WQE
+    AApp->>ANIC: ibv_post_send() 提交 WR<br/>（源 VA/lkey/4 KB, 目标 VA/rkey）入 SQ
     Note over ANIC,BMem: 阶段 3：网卡硬件直接搬运（B 的 CPU 与 RQ 全程不参与）
-    ANIC->>ANIC: 凭 lkey 通过本地 DMA 从 A 源缓冲区读出 4 KB
+    ANIC->>ANIC: 凭 lkey 通过 DMA 读出 4 KB
     ANIC->>BNIC: 封装发送 RDMA Write 报文
-    BNIC->>BMem: 校验目标 VA 范围、rkey 与写权限后，DMA 直写 B 目标 Buffer
+    BNIC->>BMem: 校验 VA、rkey 与写权限<br/>DMA 直写 B 目标 Buffer
     BNIC-->>ANIC: 返回硬件层 RC ACK 确认
     Note over AApp,ANIC: 阶段 4：A 查本地完成队列
-    ANIC->>AApp: 往本地 CQ 写入 CQE，A 调用 ibv_poll_cq() 确认写入成功
+    ANIC->>AApp: 写 CQE 到本地 CQ<br/>A 调用 ibv_poll_cq() 确认成功
 ```
 
 整套流程可以归纳为 4 句话：
@@ -244,11 +252,11 @@ flowchart LR
 - **内层信封（三层 IP 头）**：写着端到端源/目的 IP 地址，**`DSCP`（区分服务代码点）写在这个内层信封上**。
 
 ```mermaid
-flowchart LR
-    SA["服务器 A<br/>在 IP 头写入约定 DSCP"] -->|"帧头 1 + IP 头(同一 DSCP)"| S1["交换机 1<br/>按 DSCP 映射到本地优先级 3"]
-    S1 -->|"拆旧以太网头，封装新帧头 2<br/>IP 头同一 DSCP 保留"| S2["交换机 2（三层路由）<br/>按 DSCP 映射到本地优先级 3"]
-    S2 -->|"拆旧以太网头，封装新帧头 3<br/>IP 头同一 DSCP 保留"| S3["交换机 3<br/>按 DSCP 映射到本地优先级 3"]
-    S3 -->|"受 PFC 优先级 3 全程保护"| SB["服务器 B<br/>安全接收写入"]
+flowchart TB
+    SA["服务器 A：在三层 IP 头写入约定 DSCP"] -->|"以太网头 1 + IP 头（DSCP）"| S1["交换机 1：按 DSCP 映射到本地优先级 3"]
+    S1 -->|"拆旧帧头，换新帧头 2 · IP 头 DSCP 不变"| S2["交换机 2（三层路由）：按同一 DSCP 映射到优先级 3"]
+    S2 -->|"拆旧帧头，换新帧头 3 · IP 头 DSCP 不变"| S3["交换机 3：按同一 DSCP 映射到优先级 3"]
+    S3 -->|"全程受 PFC 优先级 3 保护"| SB["服务器 B：安全接收写入"]
 ```
 
 当数据包跨子网经过三层交换机（如上图的交换机 2）路由转发时，设备必须**拆掉上一跳的旧以太网头、重新封装面向下一跳的新以太网头**——贴在旧以太网头里的 `PCP` 不会自动继承过去，下一跳就认不出它是 RoCE 流量，可能错塞进普通有损队列导致丢包。
@@ -288,11 +296,11 @@ sequenceDiagram
     participant SW as 瓶颈交换机 (CP · 标记)
     participant C as 接收端 C 网卡 (NP · 回信)
 
-    A->>SW: ① 发送启用 ECN 的 RoCEv2 包（IP 头标 ECT，允许被标记）
+    A->>SW: ① 发送启用 ECN 的 RoCEv2 包<br/>（IP 头标 ECT，允许被标记）
     Note over SW: 出口排队深度达到 RED 标记条件
-    SW->>C: ② 将原包 ECN 字段改为 CE（经历拥塞），继续转发给 C
-    C-->>A: ③ 读到 CE 后，回送拥塞通知包 CNP（带限频控制，走高优先级）
-    Note over A: ④ 收到 CNP 立即降速；随后按定时器/字节数逐步提速探测
+    SW->>C: ② 改标为 CE（经历拥塞）<br/>继续转发给 C
+    C-->>A: ③ 读到 CE 后回送 CNP<br/>（带限频控制，走高优先级）
+    Note over A: ④ 收到 CNP 立即降速<br/>随后按定时器/字节数逐步提速
 ```
 
 接收端 NP 对同一条流的 CNP 会进行**限频**：短时间内收到多个带 `CE` 标记的数据包，只需由一条 CNP 代表反馈给发送端，避免通知风暴反过来挤占网络。
