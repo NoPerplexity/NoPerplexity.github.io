@@ -251,6 +251,77 @@ flowchart LR
 - **外层纸箱（二层以太网头）**：写着下一跳 MAC 地址，**`PCP` 就贴在这个外纸箱上**；
 - **内层信封（三层 IP 头）**：写着端到端源/目的 IP 地址，**`DSCP`（区分服务代码点）写在这个内层信封上**。
 
+<style>
+.rpkt-card,.rpkt-card *{box-sizing:border-box;}
+.rpkt-card{margin:1.3em 0;padding:16px 18px;background:#fafafa;border:1px solid #e1e4e8;border-radius:6px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;color:#24292e;line-height:1.5;}
+.rpkt-cap{font-size:13px;font-weight:600;color:#586069;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;}
+.rpkt-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:2px;}
+.rpkt-inner{min-width:600px;}
+.rpkt-frame{display:grid;grid-template-columns:1.15fr 1.15fr 0.95fr;gap:8px;align-items:stretch;}
+.rpkt-seg{border-radius:6px;padding:12px 12px;display:flex;flex-direction:column;justify-content:space-between;gap:6px;text-align:center;}
+.rpkt-seg-l2{background:#fffbeb;border:1.5px dashed #d97706;}
+.rpkt-seg-l3{background:#eef8fc;border:1.5px solid #258fb8;}
+.rpkt-seg-data{background:#f2fbf5;border:1.5px solid #9bd4b0;}
+.rpkt-title{font-size:13px;font-weight:700;color:#1f2328;}
+.rpkt-sub{font-size:12px;color:#57606a;}
+.rpkt-tag{display:inline-block;margin:2px auto 0;font-size:11px;font-weight:700;padding:2px 9px;border-radius:10px;white-space:nowrap;}
+.rpkt-tag-l2{background:#fef3c7;color:#9a5b13;border:1px solid #f59e0b;}
+.rpkt-tag-l3{background:#d7eff8;color:#145d7a;border:1px solid #258fb8;}
+.rpkt-tag-data{background:#dcfce7;color:#166534;border:1px solid #86efac;}
+.rpkt-notes{display:grid;grid-template-columns:1.15fr 1.15fr 0.95fr;gap:8px;margin-top:6px;align-items:start;}
+.rpkt-note{display:flex;flex-direction:column;align-items:center;gap:4px;text-align:center;}
+.rpkt-pill{font-size:11px;font-weight:700;padding:3px 10px;border-radius:12px;white-space:nowrap;}
+.rpkt-pill-l2{background:#fef3c7;color:#9a5b13;border:1px solid #f59e0b;}
+.rpkt-pill-l3{background:#e8f4f8;color:#1b6e8f;border:1px solid #258fb8;}
+.rpkt-pill-data{color:#57606a;font-size:11px;padding-top:18px;}
+</style>
+<div class="rpkt-card">
+  <div class="rpkt-cap">
+    <span>一个 RoCEv2 数据包的两层“套娃包装”</span>
+    <span>二层头每跳重封 · 三层头全程保留</span>
+  </div>
+  <div class="rpkt-scroll">
+    <div class="rpkt-inner">
+      <div class="rpkt-frame">
+        <div class="rpkt-seg rpkt-seg-l2">
+          <div class="rpkt-title">外层纸箱：以太网头（二层）</div>
+          <div class="rpkt-sub">写：下一站是谁（MAC 地址）</div>
+          <span class="rpkt-tag rpkt-tag-l2">老标签贴这里 → PCP</span>
+        </div>
+        <div class="rpkt-seg rpkt-seg-l3">
+          <div class="rpkt-title">内层信封：IP 头（三层）</div>
+          <div class="rpkt-sub">写：最终从 A 到 B（IP 地址）</div>
+          <span class="rpkt-tag rpkt-tag-l3">新标签贴这里 → DSCP</span>
+        </div>
+        <div class="rpkt-seg rpkt-seg-data">
+          <div class="rpkt-title">里面的货：RDMA 数据</div>
+          <div class="rpkt-sub">UDP / RDMA 传输头与载荷</div>
+          <span class="rpkt-tag rpkt-tag-data">目标 QP · rkey · 4 KB</span>
+        </div>
+      </div>
+      <div class="rpkt-notes">
+        <div class="rpkt-note">
+          <svg width="16" height="18" viewBox="0 0 16 18" aria-hidden="true">
+            <polygon points="8,1 3,8 13,8" fill="#b45309"></polygon>
+            <line x1="8" y1="8" x2="8" y2="17" stroke="#b45309" stroke-width="2"></line>
+          </svg>
+          <span class="rpkt-pill rpkt-pill-l2">每过一站就撕掉换新的</span>
+        </div>
+        <div class="rpkt-note">
+          <svg width="16" height="18" viewBox="0 0 16 18" aria-hidden="true">
+            <polygon points="8,1 3,8 13,8" fill="#1b6e8f"></polygon>
+            <line x1="8" y1="8" x2="8" y2="17" stroke="#1b6e8f" stroke-width="2"></line>
+          </svg>
+          <span class="rpkt-pill rpkt-pill-l3">从起点到终点全程不换！</span>
+        </div>
+        <div class="rpkt-note">
+          <span class="rpkt-pill-data">原封不动送达 B 端内存</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 ```mermaid
 flowchart TB
     SA["服务器 A：在三层 IP 头写入约定 DSCP"] -->|"以太网头 1 + IP 头（DSCP）"| S1["交换机 1：按 DSCP 映射到本地优先级 3"]
