@@ -499,25 +499,29 @@ DeepSeek-V2 / V3 提出的 **MLA（Multi-head Latent Attention）** 将每个 to
 - **单次加载、就地复用（$V \subset K$）**：既然 $V_j$ 就是 $K_j$ 的前 512 维，FlashMLA 不再将 $K, V$ 视为两份独立矩阵读取两次，而是每个 Tile **只从 HBM 加载一次 576 维潜在块进 SRAM**；算完 $S_{ij} = Q_i K_j^T$（可拆分为 512 维 NoPE 与 64 维 RoPE 子块以对齐 Tensor Core 指令步长）后，直接就地复用片上已有的前 512 维计算 $P_{ij} V_j$，将 HBM 读取量与片上 KV 占用同时砍半。
 
 ```mermaid
-flowchart LR
-    Q["打包查询 Tile: Q_group (G × d_qk) | GQA G=8 / MLA G=128"]
-    BT["映射表 block_table (逻辑页号 -> 物理页号)"]
-    POOL["非连续物理 KV 块池 (Paged KV Cache)"]
+flowchart TB
+    subgraph INPUTS["输入侧（HBM）"]
+        direction LR
+        Q["打包查询 Tile: Q_group (G × d_qk)"]
+        BT["block_table (逻辑页 -> 物理页)"]
+        POOL["非连续物理 KV 块池 (Paged KV Cache)"]
+    end
 
     subgraph KERNEL["单融合 Decode Kernel (Split-KV Thread Blocks)"]
-        LOAD["查表异步加载物理页 Tile 到 SRAM (MLA 仅加载一次 576 维)"]
-        MMA["Tensor Core 小 GEMM: S = Q_group × Kᵀ"]
-        SM["Online Softmax + 复用 V (MLA 取 K 前 512 维) 计算 P × V"]
-        OUT_S["输出局部结果 Oₛ 与 logsumexp Lₛ"]
+        direction TB
+        LOAD["1. 查表异步加载物理页 Tile 到 SRAM (MLA 仅读一次 576 维)"]
+        MMA["2. Tensor Core 小 GEMM: S = Q_group × Kᵀ (GQA G=8 / MLA G=128)"]
+        SM["3. Online Softmax + 就地复用 V (MLA 取 K 前 512 维) 计算 P × V"]
+        OUT_S["4. 输出当前 Split 局部结果 Oₛ 与 logsumexp Lₛ"]
         LOAD --> MMA --> SM --> OUT_S
     end
 
-    RED["轻量级全局 Reduction Kernel (合并各 Split)"]
+    RED["5. 轻量级全局 Reduction Kernel (按 Lₛ 重缩放并合并各 Split)"]
     FINAL["最终精确输出 O"]
 
-    Q --> MMA
     BT -->|"间接寻址"| LOAD
     POOL -->|"按 phys_id 读取"| LOAD
+    Q -->|"多头打包复用 KV"| MMA
     OUT_S --> RED --> FINAL
 ```
 
