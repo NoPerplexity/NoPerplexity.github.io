@@ -20,9 +20,9 @@ tags:
 本文按“底层硬件 → 核心算法 → 微架构进化 → 推理扩展 → 全景演进”的脉络展开：
 
 1. **硬件基石**：厘清 GPU 存储层级、SRAM 隔离真相与 DRAM 延迟来源。
-2. **FlashAttention-1 拆解**：还原三层张量视角、分块公式中的“4”、双层循环与多 Batch / 变长映射。
+2. **FlashAttention-1 拆解**：还原三层张量视角、分块公式中的“4”、双层循环、多 Batch / 变长映射，以及标准实现与 FlashAttention 的 HBM IO 定量对比。
 3. **FlashAttention-2 进化**：剖析延迟归一化、循环翻转、序列维度并行与 Split-Q Warp 分工如何使算力利用率翻倍。
-4. **Flash-Decoding 与 Split-KV 权衡**：探讨长上下文 Decode 瓶颈，以及为何不直接在 V1 上做 Split-KV。
+4. **Flash-Decoding 与现代推理融合**：探讨长上下文 Decode 瓶颈、Split-KV 权衡，以及 GQA 打包、Paged KV Cache、DeepSeek MLA 等工程融合。
 5. **四代全景演进（2022–2026）**：梳理从 Ampere、Hopper 到 Blackwell 的算法与硬件协同设计历程。
 
 <!-- more -->
@@ -268,6 +268,47 @@ parallel_for b in range(Batch_Size):
 
 尤其是中间输出 $O_i$ 的反复往返读写，带来了大量本可避免的 HBM 访存开销，这直接催生了 FlashAttention-2 的结构性重构。
 
+### 2.6 定量对比：标准 Attention vs FlashAttention 的 HBM IO 账本
+
+前面定性说明了分块能减少 HBM 读写，现在把账彻底算清楚。以**单样本、单注意力头、前向传播**为例，先按**元素个数**统计理论 HBM 读写量：
+
+- **标准 Attention（即使最精简的 3-Kernel 实现，不含独立 Mask/Dropout 往返）**：
+  1. 计算 $S = QK^T$：读 $Q, K$（$2Nd$），写 $S$（$N^2$）；
+  2. 计算 $P = \operatorname{softmax}(S)$：读 $S$（$N^2$），写 $P$（$N^2$）；
+  3. 计算 $O = PV$：读 $P, V$（$N^2 + Nd$），写 $O$（$Nd$）。
+
+  合计总访存量为：
+
+  $$4Nd + 4N^2 = \Theta(Nd + N^2)$$
+
+  若是在未融合的原生 PyTorch 实现中（再叠加独立的 Causal Mask 与 Dropout 读写往返），$N^2$ 项会进一步膨胀至 $6N^2 \sim 8N^2$。
+
+- **FlashAttention（令 $M$ 为片上 SRAM 可容纳的元素数）**：
+  - **V1**：外循环按 $B_c = \left\lceil \frac{M}{4d} \right\rceil$ 切分 $K, V$（共 $T_c = \lceil N / B_c \rceil$ 块），$K, V$ 仅读 1 次（$2Nd$）；内循环每次遍历需读 $Q$ 并读写 $O$（约 $3Nd$），合计总访存为：
+
+    $$2Nd + 3 T_c Nd = 2Nd + 3\left\lceil \frac{N}{B_c} \right\rceil Nd = \Theta\!\left(\frac{N^2 d^2}{M}\right)$$
+
+  - **V2**：翻转循环后 $Q_i$ 仅读 1 次、$O_i$ 常驻寄存器仅写 1 次，仅需重复读 $K, V$（共 $T_r = \lceil N / B_r \rceil$ 次），常数因子进一步收敛至 $2Nd + 2 T_r Nd$；配合 Causal Mask 跳过上三角块后，实际遍历块数再直接减半。
+
+**代入真实规格算一笔账**：设序列长度 $N = 16\text{K} = 16384$、头维度 $d = 128$、精度 **FP16（2 Bytes）**，硬件取 **A100（每 SM SRAM 192 KB）**：
+
+- 单个输入/输出矩阵（$Q, K, V, O$ 之一）：$16384 \times 128 \times 2\text{ B} = \mathbf{4\text{ MiB}}$；
+- 单个 $N \times N$ 中间注意力矩阵（$S$ 或 $P$）：$16384^2 \times 2\text{ B} = \mathbf{512\text{ MiB}}$；
+- A100 每 SM 可容纳的 FP16 元素数：$M = 196{,}608 / 2 = \mathbf{98{,}304}$。
+
+| 方案 | 公式与参数代入（$N=16384, d=128$, FP16） | 单头前向 HBM 读写量 | 相对标准精简版 IO 缩减 |
+| :--- | :--- | :--- | :--- |
+| **标准 Attention（原生 PyTorch 含独立 Mask+Dropout）** | $4Nd + 8N^2 = 16 + 4096\text{ MiB}$ | **4,112 MiB (~4.02 GiB)** | 0.5×（基准的 2 倍） |
+| **标准 Attention（精简 3-Kernel：Matmul+Softmax+Matmul）** | $4Nd + 4N^2 = 16 + 2048\text{ MiB}$ | **2,064 MiB (~2.02 GiB)** | **1×（基准）** |
+| **FlashAttention-1（理论分块 $B_c = \lceil M/(4d) \rceil = 192, T_c = 86$）** | $2Nd + 3 T_c Nd = 8 + 1032\text{ MiB}$ | **1,040 MiB (~1.02 GiB)** | **~2.0×**（相对原生 ~4.0×） |
+| **FlashAttention-2（工程分块 $B_r = 128, T_r = 128$，全注意力）** | $2Nd + 2 T_r Nd = 8 + 1024\text{ MiB}$ | **1,032 MiB (~1.01 GiB)** | **~2.0×**（相对原生 ~4.0×） |
+| **FlashAttention-2（工程分块 $B_r = 128$ + Causal Mask 剪枝）** | $2Nd + T_r Nd \approx 8 + 512\text{ MiB}$ | **~520 MiB** | **~4.0×**（相对原生 **~7.9×**） |
+
+> **两个容易被忽略的关键洞察**：
+>
+> 1. **$d^2 / M$ 的敏感性**：从 $\Theta\!\left(\frac{N^2 d^2}{M}\right)$ 可以看出，FlashAttention 的 IO 与 $d^2$ 成正比。如果 $d = 64$（如 GPT-2），$d^2$ 缩小 4 倍，单头流量骤降至约 **260 MiB**（相对标准实现约 **8×–16×** 缩减）；而当 $d$ 增大到 128、256 甚至 DeepSeek MLA 的 **576** 时，片上 SRAM 压力急剧上升，这正是 4.4 节大维度专用内核必须重构分块的根源。
+> 2. **L2 Cache 的工程红利**：上表是“每次读都穿透到 HBM”的最坏上界。实际上单头 $K + V$ 仅占 **8 MiB**，远小于 A100 的 **40 MB L2 Cache**。并发访问时大量 $K, V$ 块直接命中片上 L2，真实 HBM 流量还会远低于上表估算，同时峰值显存直接省下了整整 GB 级的中间矩阵 $S$ 与 $P$。
+
 ---
 
 ## 三、FlashAttention V2 的五大核心进化：算力利用率翻倍的秘密
@@ -417,6 +458,74 @@ flowchart TD
   - 反观 V2 的 Split-Q，不同 Thread Block 之间**完全没有数据依赖**，无需中间显存，也无需第二阶段归约。
 
 > **一句话总结**：Split-KV 是“为了并行度，用额外的 HBM 归约开销做交换”。当 $Q$ 很长时，V2 的 Split-Q 是**零归约开销**的最优解；只有当 $Q$ 短到切无可切（Decode 阶段 $N_q = 1$）时，Split-KV 才处于最精确的生态位。
+
+### 4.4 现代推理引擎的工程融合：GQA 打包、Paged KV Cache 与 MLA 非对称维度
+
+在真实的生产级推理引擎（vLLM、SGLang、TensorRT-LLM）中，Flash-Decoding 并不是独立调用一个连续内存的 MHA Kernel，而是与三项关键工程特性深度融合，才能同时压榨显存利用率与 Tensor Core 算力。
+
+#### 1. GQA 打包：把 Decode 从纯访存受限的 GEMV 变成小 GEMM
+
+传统 MHA Decode 阶段，每个头只有一个查询向量 $Q$（形状 `[1, d]`），与 $K^T$（`[d, N]`）相乘本质上是向量-矩阵乘（**GEMV**）：
+
+- FP16 精度下，每从 HBM 读取 2 字节 KV 元素仅做 2 次浮点乘加，算术强度仅约 **1 FLOP/Byte**，远低于 A100 跑满算力所需的 156 FLOPs/Byte 阈值。
+- 更尴尬的是，GPU 的 Tensor Core 指令最小矩阵维度通常要求 $m \ge 8$ 或 $16$（如 Ampere 的 `mma.sync.m16n8k16` 与 Hopper 的 `wgmma`）。如果只喂 1 行向量，硬件矩阵计算通道会被大幅浪费。
+
+现代大模型（如 Llama-3 70B、Qwen2.5-72B）普遍采用 **GQA（Grouped-Query Attention）**，每组有 $G$ 个 Query Head（常见 $G = 8$）共享同一份 KV Head。FlashAttention / Flash-Decoding 的工程做法是**把 Head Group 维度 $G$ 折叠进 $Q$ 的行维度**：不再为每个 Q Head 单独启动 Kernel 重复读 KV，而是将共享同一组 KV 的 $G$ 个查询向量打包成一个 **`[G, d]`** 的小矩阵 Tile（若叠加投机解码一次验证 $q_{\text{len}}$ 个 token，则进一步扩大为 `[G × q_len, d]`）。
+
+这一改动带来双重收益：① HBM 中 KV Cache 的读取量直接降为 **$1/G$**；② 算术强度提升 $G$ 倍，把低效的 GEMV 转化为能直接喂进 **Tensor Core** 的小 GEMM。
+
+#### 2. Paged KV Cache（PagedAttention）融合：内核内 `block_table` 间接寻址
+
+在在线服务中，按最大序列长度预分配连续 KV Cache 会导致严重的显存碎片。**PagedAttention** 借鉴操作系统虚拟内存分页机制，将 KV Cache 切分为固定大小的物理页（Page / Block，常见 `page_size = 16` 或 `64` tokens）放入全局物理块池，每条请求仅维护一张轻量级映射表 `block_table[seq_id]`（逻辑页号 → 物理页号）。
+
+早期朴素实现需要先用拷贝 Kernel 把离散页拼成连续张量再调用 Attention，白白消耗 HBM 带宽。现代融合接口（如 `flash_attn_with_kvcache(..., block_table=...)` 以及 FlashInfer 等）直接将分页寻址**融进 FlashAttention / Flash-Decoding 的内循环**：
+
+- **分块与物理页对齐**：将 KV 分块大小 $B_c$ 设为 `page_size` 的整数倍（或相等，例如 `page_size = 64` 时 1 个物理页恰好对应 1 个 Tile；`page_size = 16, B_c = 64` 时每个 Tile 查 4 个物理页）。
+- **片上间接加载**：内循环遍历逻辑块 $j$ 时，不再做连续地址步进 `kv_base + j * B_c`，而是先查表得到 `phys_id = block_table[logical_page]`，再按物理页地址直接将 $K_j, V_j$ 异步搬入 SRAM。
+
+最终在**单个融合 Kernel** 内同时达成零额外拷贝、低显存碎片、Split-KV 高并行与 Tensor Core 高利用。
+
+#### 3. DeepSeek MLA 与非对称头维度（$d_{qk} \neq d_v$）：FlashMLA 的设计启发
+
+DeepSeek-V2 / V3 提出的 **MLA（Multi-head Latent Attention）** 将每个 token 的 KV 压缩为一个共享的低秩潜在向量 $c_t^{KV} \in \mathbb{R}^{512}$ 和一个共享的解耦 RoPE 向量 $k_t^R \in \mathbb{R}^{64}$。在推理 Decode 的 **Absorb（矩阵吸收）模式**下，升维投影矩阵 $W^{UK}, W^{UV}$ 分别被吸收到 Query 与 Output 侧，注意力内核直接在压缩后的潜在缓存上计算：
+
+- 参与 $QK^T$ 点积的头维度为 $d_{qk} = 512 + 64 = \mathbf{576}$；
+- 参与 $PV$ 加权求和的头维度为 $d_v = \mathbf{512}$，且 **$V$ 正好就是 $K = [c_t^{KV}; k_t^R]$ 的前 512 维**；
+- 全部 Query Head（例如 DeepSeek-V3 的 128 个头）共享同一份潜在缓存，形态上等价于 **$G = 128$ 的极致 MQA**，把 GQA 打包的算术强度收益推到极致。
+
+这对传统 FlashAttention 内核提出了两个新挑战，并直接催生了 **FlashMLA**（以及 FlashAttention-3 对 `headdim_qk != headdim_v` 的原生支持）：
+
+- **非对称超大维度冲击 SRAM 预算**：传统 FA2 模板假设 $d_q = d_k = d_v \in \{64, 128, 256\}$。结合 2.6 节的 $\Theta\!\left(\frac{N^2 d^2}{M}\right)$ 可知，当维度飙升至 576/512 时，若仍按传统方式在 SRAM 分别缓存 $K_j$ 和 $V_j$，片上存储与寄存器压力会骤增，必须重新设计 Tile 切分与流水线调度。
+- **单次加载、就地复用（$V \subset K$）**：既然 $V_j$ 就是 $K_j$ 的前 512 维，FlashMLA 不再将 $K, V$ 视为两份独立矩阵读取两次，而是每个 Tile **只从 HBM 加载一次 576 维潜在块进 SRAM**；算完 $S_{ij} = Q_i K_j^T$（可拆分为 512 维 NoPE 与 64 维 RoPE 子块以对齐 Tensor Core 指令步长）后，直接就地复用片上已有的前 512 维计算 $P_{ij} V_j$，将 HBM 读取量与片上 KV 占用同时砍半。
+
+```mermaid
+flowchart LR
+    Q["打包查询 Tile: Q_group (G × d_qk) | GQA G=8 / MLA G=128"]
+    BT["映射表 block_table (逻辑页号 -> 物理页号)"]
+    POOL["非连续物理 KV 块池 (Paged KV Cache)"]
+
+    subgraph KERNEL["单融合 Decode Kernel (Split-KV Thread Blocks)"]
+        LOAD["查表异步加载物理页 Tile 到 SRAM (MLA 仅加载一次 576 维)"]
+        MMA["Tensor Core 小 GEMM: S = Q_group × Kᵀ"]
+        SM["Online Softmax + 复用 V (MLA 取 K 前 512 维) 计算 P × V"]
+        OUT_S["输出局部结果 Oₛ 与 logsumexp Lₛ"]
+        LOAD --> MMA --> SM --> OUT_S
+    end
+
+    RED["轻量级全局 Reduction Kernel (合并各 Split)"]
+    FINAL["最终精确输出 O"]
+
+    Q --> MMA
+    BT -->|"间接寻址"| LOAD
+    POOL -->|"按 phys_id 读取"| LOAD
+    OUT_S --> RED --> FINAL
+```
+
+| 架构类型 | Q/KV 共享比 $G$ | 有效头维度 ($d_{qk} / d_v$) | Decode 计算形态 | 内核核心优化点 |
+| :--- | :--- | :--- | :--- | :--- |
+| **MHA（传统多头）** | $G = 1$ | 对称（常见 128 / 128） | 纯 GEMV（访存极度受限） | Split-KV 吃满 HBM 带宽 |
+| **GQA（分组查询）** | $G = 4 \sim 8$ | 对称（常见 128 / 128） | 小 GEMM（`[G, d]`） | Q Head 打包进 Tensor Core + `block_table` 融合 |
+| **MLA（Absorb 模式）** | $G = 128$（等价 MQA） | 非对称（**576 / 512**） | 饱满 GEMM（高算术强度） | 单次加载共享前 512 维 ($V \subset K$) + 专用分块（FlashMLA） |
 
 ---
 
