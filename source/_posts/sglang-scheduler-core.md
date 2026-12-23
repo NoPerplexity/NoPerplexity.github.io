@@ -87,33 +87,29 @@ recv_requests()           # 接收新请求并入 waiting_queue
 
 ```mermaid
 flowchart TB
-    S1["1. HTTP 接入与分词 (TokenizerManager)<br/>创建 ReqState / asyncio.Event，Tokenize 为 4096 input_ids"]
-    GRAM["可选：结构化输出异步编译 (grammar_queue)<br/>XGrammar 编译 JSON/Regex FSM，完成后放行"]
-    S2["2. 调度器收包与入队 (recv_requests)<br/>TP Rank 0 广播同步，各 Rank 构造 Req 放入 waiting_queue"]
-    S3["3. 前缀匹配、排序与准入 (SchedulePolicy + PrefillAdder)<br/>match_prefix 命中 3000 tokens，按策略排序<br/>inc_lock_ref 锁住前缀，分配 req_pool_idx 与 1096 个 slot_id"]
-    S4["4. Prefill 执行 (ForwardMode.EXTEND)<br/>只计算未命中的 1096 tokens（若超 chunk 预算则暂存 chunked_req）"]
-    TTFT["采样首字 Token (TTFT 达成)<br/>推给 DetokenizerManager，请求并入 running_batch"]
-    S5["5. 连续 Decode 循环 (running_batch)<br/>每轮动态新分 1 个 slot_id，CUDA Graph / Overlap Future Token 续跑<br/>DetokenizerManager 按双偏移量持续 SSE 推流"]
-    RET["异常分支 A：显存耗尽触发 retract_decode<br/>混布：拼回已生成 token 退回 waiting_queue 重算<br/>PD 分离 D 节点：KV offload 至 CPU 内存"]
-    ABORT["异常分支 B：客户端断连触发 AbortReq<br/>标记中止，跳过后续计算立即进入资源清理"]
-    S6["6. 终止判定 (process_batch_result)<br/>命中 EOS / Stop String / max_new_tokens / Abort<br/>(Overlap 模式下丢弃多算的 1 个多余 token)"]
-    S7["7. KV 归树与资源释放<br/>cache_finished_req 写入完整 Prompt+Output KV<br/>dec_lock_ref 解锁前缀，归还 req_pool_idx，关闭 SSE 流"]
+    S1["1. HTTP 接入与分词<br/>TokenizerManager"]
+    S2["2. 收包入队<br/>waiting_queue"]
+    S3["3. 前缀匹配与准入<br/>match_prefix / inc_lock_ref"]
+    S4["4. Prefill (EXTEND)<br/>计算未命中后缀，产出首字"]
+    S5["5. 连续 Decode<br/>running_batch 持续推流"]
+    S6["6. 终止与资源回收<br/>KV 归树 / dec_lock_ref / 释放槽位"]
 
-    S1 -->|"ZMQ: TokenizedGenerateReqInput"| S2
-    S1 -.->|"带 Grammar 约束"| GRAM -.-> S2
+    RET["异常 A：OOM 抢占<br/>retract_decode"]
+    ABORT["异常 B：客户端断连<br/>AbortReq"]
+
+    S1 -->|"ZMQ"| S2
     S2 --> S3
-    S3 -->|"准入通过"| S4
-    S4 -.->|"未完结 Chunk"| S4
-    S4 -->|"最后一个 Chunk 完成"| TTFT
-    TTFT --> S5
-    S5 -->|"未结束，继续下一轮"| S5
-    S5 -.->|"KV 槽位不足且无可驱逐叶子"| RET -.-> S2
-    S5 -.->|"客户端取消 / 超时"| ABORT --> S7
-    S5 -->|"满足停止条件"| S6
-    S6 --> S7
+    S3 --> S4
+    S4 -->|"TTFT"| S5
+    S5 -->|"EOS / Stop / 达上限"| S6
+
+    S5 -.->|"显存耗尽"| RET
+    RET -.->|"退回队列"| S2
+    S5 -.->|"中途取消"| ABORT
+    ABORT -.-> S6
 ```
 
-### 2.1 七个关键阶段逐一拆解
+### 2.1 六步主路径与两条异常分支
 
 1. **HTTP 接入与分词（`TokenizerManager`）**  
    请求进入主进程后，`TokenizerManager` 为其创建唯一的请求 ID、`ReqState` 状态对象以及用于等待流式结果的 `asyncio.Event`，并将文本 Prompt 分词为长度为 `4096` 的 `input_ids`，通过 ZMQ 发送 `TokenizedGenerateReqInput` 给调度进程。
@@ -130,16 +126,17 @@ flowchart TB
    - 最后一个 chunk 计算完成后，模型对末尾位置做采样产出第 1 个输出 token，调度器将其发往 `DetokenizerManager` 推送首字——**用户侧感知的 TTFT 就在此刻达成**——同时将该请求合并入 `running_batch`。
 5. **连续 Decode 与流式输出（决定 ITL / TPOT）**  
    请求进入 `running_batch` 后，每一轮迭代只需动态新划拨 **1 个 `slot_id`** 并写入页表，GPU 通过回放 CUDA Graph 执行单步自回归解码（在默认 Overlap 模式下，CPU 会提前用 Future Token 占坑，GPU 原地替换填空无缝启动下一轮）。每步产出的 token ID 异步发往 `DetokenizerManager`，由其按双偏移量处理多字节 UTF-8 字符边界与停止词前缀缓冲后，再通过 ZMQ 回调主进程唤醒 `asyncio.Event` 完成 SSE 推流。
-6. **运行期异常分支（`retract_decode` 抢占 & `AbortReq` 取消）**  
-   请求在 Decode 期间并非总能一帆风顺地跑到终点：
-   - **显存耗尽抢占（`retract_decode`）**：若某一步全批都需要 `+1` 槽位且 RadixCache 无可驱逐叶子节点，该请求可能被选中撤回。混布模式下，它**已生成的 output token 会被拼回原始 prompt 末尾**并解锁释放 KV，重新塞回 `waiting_queue` 等待后续重新 Prefill；而在 PD 分离的纯 Decode 节点上，则会把 KV Cache 卸载到 CPU 内存稍后加载恢复。
-   - **客户端中途断连（`AbortReq`）**：主进程感知连接断开后发送中止消息，调度器标记该请求终止，跳过后续计算并直接进入清理阶段释放显存。
-7. **终止判定、KV 归树与资源释放（`process_batch_result`）**  
+6. **终止判定、KV 归树与资源释放（`process_batch_result`）**  
    `Scheduler` 在每步后处理中优先检查 Stop String 与 EOS（以及是否达到 `max_new_tokens = 512` 或收到 `AbortReq`）。一旦确认终止：
    - 若 Overlap 流水线已经顺手多算了 1 个多余 token，直接丢弃并回收该槽位；
    - 调用 **`cache_finished_req`** 将完整 **「4096 Prompt + 实际 Output」** 的 KV 槽位索引插入 RadixCache（后续同前缀多轮对话即可直接命中复用）；
    - 调用 **`dec_lock_ref`** 解除先前锁住的前缀引用计数（此时这些节点在无人复用后变为可被 LRU 淘汰）；
    - 归还页表行 `req_pool_idx`，向 `DetokenizerManager` 发送终态标识并关闭 SSE 流。
+
+**两条运行期异常分支：**
+
+- **异常 A：显存耗尽抢占（`retract_decode`）**：若 Decode 某一步全批都需要 `+1` 槽位且 RadixCache 无可驱逐叶子节点，该请求可能被选中撤回。混布模式下，它**已生成的 output token 会被拼回原始 prompt 末尾**并解锁释放 KV，重新塞回 `waiting_queue` 等待后续重新 Prefill；而在 PD 分离的纯 Decode 节点上，则会把 KV Cache 卸载到 CPU 内存稍后加载恢复。
+- **异常 B：客户端中途断连（`AbortReq`）**：主进程感知连接断开后发送中止消息，调度器标记该请求终止，跳过后续计算并直接进入清理阶段释放显存。
 
 ### 2.2 生命周期各阶段与核心延迟指标映射
 
