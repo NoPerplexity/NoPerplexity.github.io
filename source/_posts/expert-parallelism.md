@@ -76,7 +76,17 @@ GPU 3 (t4) ->    (空)    |    (空)    |     t4     |     t4
 
 > **同卡去重细节**：如果 `t1` 同时选中了 `E2` 和 `E3`（两者都在 `GPU 1` 上），`GPU 0` 在 Dispatch 时只需发 **1 份** `t1` 给 `GPU 1`，到达后再本地同时喂给 `E2` 和 `E3`，省去重复传输。
 
-**Step 3：本地专家计算（Grouped GEMM，零通信）**
+**Step 3：卡内按专家重排（Local Permute）与 Grouped GEMM（零通信）**
+
+> **单卡多专家的内存排布视角（跨卡看 Rank，卡内看 Expert）**：底层 `All-to-Allv` 只认识目标 Rank、不认识具体专家，一张卡上的多个专家共用同一段收发缓冲区：
+> ```text
+> 发前 send_buf (按目标卡分桶): [ 发往 GPU 0 | 发往 GPU 1 | 发往 GPU 2 | 发往 GPU 3 ]
+> 收后 recv_buf (按来源卡排列): [ 来自 GPU 0 | 来自 GPU 1 | 来自 GPU 2 | 来自 GPU 3 ]  ← 此时给 E0 和 E1 的 Token 混在一起
+> Local Permute (按本卡专家归类): [ 所有给 E0 的 Token | 所有给 E1 的 Token ]          ← 交给 Grouped GEMM 单次 Kernel 算完
+> ```
+> 算完后再按逆映射排回「来源卡」顺序，进入 Step 4 回传。
+
+对应到本例：
 - `GPU 0` 算 `E0(t2)`、`E1(t3)`；
 - `GPU 1` 批量算 `E2([t1, t3])`、`E3(t2)`；
 - `GPU 2` 算 `E4(t4)`（跳过空闲的 `E5`）；
@@ -197,6 +207,8 @@ flowchart LR
 - 周期性统计各专家的真实路由热度；
 - 额外预留一批物理槽位（例如 256 个逻辑专家部署在 320 个物理槽位上），把最热的专家复制多份分散放到不同 GPU；
 - 推理时，命中热点逻辑专家的 Token 按轮询或随机均摊到其多个物理副本上，从而拉平各卡的通信量与计算耗时。
+
+> 关于为什么 DP 分流后仍需专家负载均衡、Prefill 1k 真实长尾分布、`linear` vs `round_robin` 放置策略权衡、两级分层 EPLB、副本亲和选择与在线热迁移的完整解析，详见专题文章《[EP 负载均衡（Expert Parallelism Load Balancing）全景解析](/2026/12/29/ep-load-balancing/)》。
 
 ### 6.3 DeepEP：双层通信与 Prefill/Decode 异构 Kernel
 
