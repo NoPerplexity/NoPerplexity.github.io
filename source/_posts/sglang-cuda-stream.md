@@ -178,37 +178,136 @@ flowchart TB
 
 理清这六个动作后，再看 `Scheduler.event_loop_overlap()` 在稳态下的一轮完整三流协作时序：
 
-```mermaid
-sequenceDiagram
-    participant CPU as CPU 主线程
-    participant SS as schedule_stream<br/>(元数据 H2D)
-    participant FS as forward_stream<br/>(主计算 / FutureMap)
-    participant CS as copy_stream<br/>(结果异步 D2H)
-
-    Note over CPU,CS: 稳态前提：Step t 已排进 forward_stream，现在进入新一轮调度循环
-
-    par 阶段 1：GPU 跑 Step t，CPU 同步准备并异步提交 Step t+1
-        FS->>FS: Forward t + Sample t<br/>publish: 把 Step t 真实 token 写入显存 FutureMap
-        FS-->>CS: Event 通知 Step t 采样完成
-        CS->>CS: 异步 D2H 拷贝 Step t 结果<br/>末尾打下 copy_done(t)
-    and
-        CPU->>SS: 组 Batch t+1：提交元数据 H2D / 页表更新
-        SS-->>FS: (1) _sched_to_fwd_event (RAW)<br/>等元数据就绪再启动 Step t+1
-        CPU->>FS: 异步发射 Step t+1 全部指令（Host 瞬间返回）
-    end
-
-    par 阶段 2（核心重叠）：GPU 无缝跑 Step t+1，CPU 回头收 Step t 并准备 Step t+2
-        FS->>FS: resolve: 从 FutureMap 原地取 Step t 真实 token 填入输入
-        FS-->>SS: (2) shared_read_done (WAR)<br/>共享输入已拷走，放行 schedule_stream
-        FS->>FS: Forward t+1 + Sample t+1<br/>publish: 把 Step t+1 真实 token 写入 FutureMap
-        FS-->>CS: (3) Event 通知 Step t+1 采样完成
-        CS->>CS: 异步 D2H 拷贝 Step t+1 结果<br/>末尾打下 copy_done(t+1)
-    and
-        CS-->>CPU: (4) copy_done(t).synchronize()<br/>阻塞拿到 Step t 的真实 token
-        CPU->>CPU: 后处理 Step t（判 EOS/Stop、更新 RadixCache、推流）
-        CPU->>SS: 开始准备 Step t+2 元数据 H2D<br/>（受 WAR 屏障保护，绝不写脏 Step t+1）
-    end
-```
+<div style="margin:1.5em 0;border:1px solid #d0d7de;border-radius:8px;background:#ffffff;overflow:hidden;box-shadow:0 1px 3px rgba(16,24,40,0.06);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;">
+  <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:10px 16px;background:#f6f8fa;border-bottom:1px solid #d0d7de;">
+    <span style="font-size:13.5px;font-weight:600;color:#1f2328;">event_loop_overlap 三流异步重叠时间线（Nsight Systems 视角）</span>
+    <span style="display:flex;flex-wrap:wrap;gap:12px;font-size:11.5px;color:#57606a;">
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#dbeafe;border:1px solid #2563eb;display:inline-block;"></span>Forward / Sample</span>
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#fef3c7;border:1px solid #d97706;display:inline-block;"></span>resolve (显存填空)</span>
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#ccfbf1;border:1px solid #0d9488;display:inline-block;"></span>publish (写 FutureMap)</span>
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#ffedd5;border:1px solid #ea580c;display:inline-block;"></span>异步 D2H</span>
+    </span>
+  </div>
+  <div style="overflow-x:auto;-webkit-overflow-scrolling:touch;padding:10px 12px 6px 12px;background:#ffffff;">
+    <svg viewBox="0 0 960 392" width="100%" style="min-width:760px;display:block;height:auto;" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0284c7"/>
+        </marker>
+        <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0d9488"/>
+        </marker>
+        <marker id="arr-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#ea580c"/>
+        </marker>
+        <marker id="arr-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#e11d48"/>
+        </marker>
+      </defs>
+      <line x1="158" y1="24" x2="934" y2="24" stroke="#94a3b8" stroke-width="1.5"/>
+      <polygon points="934,20 944,24 934,28" fill="#94a3b8"/>
+      <text x="162" y="17" font-size="11" font-weight="600" fill="#64748b">时间轴 (Time)</text>
+      <text x="320" y="17" font-size="11" fill="#64748b" text-anchor="middle">Step t 执行期</text>
+      <text x="568" y="17" font-size="11" font-weight="600" fill="#1d4ed8" text-anchor="middle">Step t+1 执行期（核心重叠窗口）</text>
+      <text x="828" y="17" font-size="11" fill="#64748b" text-anchor="middle">Step t+2 执行期</text>
+      <rect x="6" y="42" width="948" height="62" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+      <rect x="6" y="130" width="948" height="62" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+      <rect x="6" y="224" width="948" height="68" rx="6" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.2"/>
+      <rect x="6" y="320" width="948" height="62" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+      <line x1="422" y1="30" x2="422" y2="384" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4,3"/>
+      <line x1="714" y1="30" x2="714" y2="384" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4,3"/>
+      <line x1="154" y1="42" x2="154" y2="104" stroke="#e2e8f0" stroke-width="1"/>
+      <text x="16" y="69" font-size="12.5" font-weight="700" fill="#1e293b">CPU 主线程</text>
+      <text x="16" y="87" font-size="10.5" fill="#64748b">Scheduler 主循环</text>
+      <line x1="154" y1="130" x2="154" y2="192" stroke="#e2e8f0" stroke-width="1"/>
+      <text x="16" y="157" font-size="12" font-weight="700" fill="#0369a1">schedule_stream</text>
+      <text x="16" y="175" font-size="10.5" fill="#64748b">元数据 H2D / 页表</text>
+      <line x1="154" y1="224" x2="154" y2="292" stroke="#bfdbfe" stroke-width="1"/>
+      <text x="16" y="253" font-size="12.5" font-weight="700" fill="#1d4ed8">forward_stream</text>
+      <text x="16" y="272" font-size="10.5" fill="#3b82f6">主计算 / 采样 (0 气泡)</text>
+      <line x1="154" y1="320" x2="154" y2="382" stroke="#e2e8f0" stroke-width="1"/>
+      <text x="16" y="347" font-size="12.5" font-weight="700" fill="#c2410c">copy_stream</text>
+      <text x="16" y="365" font-size="10.5" fill="#64748b">结果异步 D2H</text>
+      <rect x="164" y="50" width="142" height="46" rx="5" fill="#f3e8ff" stroke="#7c3aed" stroke-width="1.3"/>
+      <text x="235" y="70" font-size="11.5" font-weight="600" fill="#5b21b6" text-anchor="middle">组 Batch t+1</text>
+      <text x="235" y="86" font-size="10" fill="#6d28d9" text-anchor="middle">分配槽位 / Future 占坑</text>
+      <rect x="310" y="50" width="102" height="46" rx="5" fill="#e0e7ff" stroke="#4f46e5" stroke-width="1.3"/>
+      <text x="361" y="70" font-size="11.5" font-weight="600" fill="#3730a3" text-anchor="middle">发射 Step t+1</text>
+      <text x="361" y="86" font-size="10" fill="#4338ca" text-anchor="middle">异步入队，不阻塞</text>
+      <rect x="416" y="50" width="96" height="46" rx="5" fill="#fff1f2" stroke="#e11d48" stroke-width="1.3" stroke-dasharray="4,2"/>
+      <text x="464" y="70" font-size="11" font-weight="600" fill="#be123c" text-anchor="middle">等 copy_done(t)</text>
+      <text x="464" y="86" font-size="10" fill="#e11d48" text-anchor="middle">仅等上一轮结果</text>
+      <rect x="516" y="50" width="114" height="46" rx="5" fill="#dcfce7" stroke="#16a34a" stroke-width="1.3"/>
+      <text x="573" y="70" font-size="11.5" font-weight="600" fill="#166534" text-anchor="middle">后处理 Step t</text>
+      <text x="573" y="86" font-size="10" fill="#15803d" text-anchor="middle">判 EOS / 归树 / 推流</text>
+      <rect x="634" y="50" width="96" height="46" rx="5" fill="#f3e8ff" stroke="#7c3aed" stroke-width="1.3"/>
+      <text x="682" y="70" font-size="11.5" font-weight="600" fill="#5b21b6" text-anchor="middle">组 + 发射 t+2</text>
+      <text x="682" y="86" font-size="10" fill="#6d28d9" text-anchor="middle">提前排进 GPU 队列</text>
+      <rect x="734" y="50" width="70" height="46" rx="5" fill="#fff1f2" stroke="#e11d48" stroke-width="1.3" stroke-dasharray="4,2"/>
+      <text x="769" y="70" font-size="10.5" font-weight="600" fill="#be123c" text-anchor="middle">等 copy</text>
+      <text x="769" y="86" font-size="10" fill="#e11d48" text-anchor="middle">done(t+1)</text>
+      <rect x="808" y="50" width="136" height="46" rx="5" fill="#dcfce7" stroke="#16a34a" stroke-width="1.3"/>
+      <text x="876" y="70" font-size="11.5" font-weight="600" fill="#166534" text-anchor="middle">后处理 Step t+1 ...</text>
+      <text x="876" y="86" font-size="10" fill="#15803d" text-anchor="middle">判 EOS / 归树 / 推流</text>
+      <rect x="234" y="138" width="150" height="46" rx="5" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.3"/>
+      <text x="309" y="158" font-size="11.5" font-weight="600" fill="#075985" text-anchor="middle">H2D 元数据 / 页表 t+1</text>
+      <text x="309" y="174" font-size="10" fill="#0369a1" text-anchor="middle">写入共享输入缓冲区</text>
+      <rect x="520" y="147" width="88" height="28" rx="14" fill="#f0fdfa" stroke="#0d9488" stroke-width="1" stroke-dasharray="3,2"/>
+      <text x="564" y="165" font-size="10.5" font-weight="600" fill="#0f766e" text-anchor="middle">WAR 已放行</text>
+      <rect x="614" y="138" width="96" height="46" rx="5" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.3"/>
+      <text x="662" y="158" font-size="11.5" font-weight="600" fill="#075985" text-anchor="middle">H2D 元数据 t+2</text>
+      <text x="662" y="174" font-size="10" fill="#0369a1" text-anchor="middle">与 Forward t+1 重叠</text>
+      <rect x="164" y="232" width="186" height="52" rx="5" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+      <text x="257" y="254" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">Forward t + Sample t</text>
+      <text x="257" y="272" font-size="10" fill="#1d4ed8" text-anchor="middle">CUDA Graph 回放 / 模型前向</text>
+      <rect x="352" y="232" width="68" height="52" rx="5" fill="#ccfbf1" stroke="#0d9488" stroke-width="1.5"/>
+      <text x="386" y="254" font-size="11.5" font-weight="700" fill="#115e59" text-anchor="middle">publish t</text>
+      <text x="386" y="272" font-size="9.5" fill="#0f766e" text-anchor="middle">写 FutureMap</text>
+      <rect x="424" y="232" width="84" height="52" rx="5" fill="#fef3c7" stroke="#d97706" stroke-width="1.5"/>
+      <text x="466" y="254" font-size="11.5" font-weight="700" fill="#92400e" text-anchor="middle">resolve t+1</text>
+      <text x="466" y="272" font-size="9.5" fill="#b45309" text-anchor="middle">显存原地填空</text>
+      <rect x="514" y="232" width="130" height="52" rx="5" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+      <text x="579" y="254" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">Forward t+1</text>
+      <text x="579" y="272" font-size="10" fill="#1d4ed8" text-anchor="middle">+ Sample t+1（零空泡）</text>
+      <rect x="646" y="232" width="66" height="52" rx="5" fill="#ccfbf1" stroke="#0d9488" stroke-width="1.5"/>
+      <text x="679" y="254" font-size="11" font-weight="700" fill="#115e59" text-anchor="middle">publish</text>
+      <text x="679" y="272" font-size="9.5" fill="#0f766e" text-anchor="middle">Step t+1</text>
+      <rect x="716" y="232" width="84" height="52" rx="5" fill="#fef3c7" stroke="#d97706" stroke-width="1.5"/>
+      <text x="758" y="254" font-size="11.5" font-weight="700" fill="#92400e" text-anchor="middle">resolve t+2</text>
+      <text x="758" y="272" font-size="9.5" fill="#b45309" text-anchor="middle">显存原地填空</text>
+      <rect x="804" y="232" width="140" height="52" rx="5" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+      <text x="874" y="254" font-size="12" font-weight="700" fill="#1e3a8a" text-anchor="middle">Forward t+2 ...</text>
+      <text x="874" y="272" font-size="10" fill="#1d4ed8" text-anchor="middle">同流 FIFO 无缝衔接</text>
+      <rect x="424" y="328" width="88" height="46" rx="5" fill="#ffedd5" stroke="#ea580c" stroke-width="1.3"/>
+      <text x="468" y="348" font-size="11.5" font-weight="600" fill="#9a3412" text-anchor="middle">异步 D2H t</text>
+      <text x="468" y="364" font-size="9.5" fill="#c2410c" text-anchor="middle">记录 copy_done(t)</text>
+      <rect x="716" y="328" width="88" height="46" rx="5" fill="#ffedd5" stroke="#ea580c" stroke-width="1.3"/>
+      <text x="760" y="348" font-size="11.5" font-weight="600" fill="#9a3412" text-anchor="middle">异步 D2H t+1</text>
+      <text x="760" y="364" font-size="9.5" fill="#c2410c" text-anchor="middle">记录 copy_done</text>
+      <path d="M 384 184 L 384 208 L 434 208 L 434 229" fill="none" stroke="#0284c7" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+      <circle cx="408" cy="208" r="9.5" fill="#0284c7"/>
+      <text x="408" y="212" font-size="11" font-weight="700" fill="#ffffff" text-anchor="middle">1</text>
+      <path d="M 710 184 L 710 208 L 724 208 L 724 229" fill="none" stroke="#0284c7" stroke-width="1.4" stroke-dasharray="3,2" marker-end="url(#arr-blue)"/>
+      <path d="M 488 232 L 488 187" fill="none" stroke="#0d9488" stroke-width="1.8" marker-end="url(#arr-teal)"/>
+      <circle cx="488" cy="208" r="9.5" fill="#0d9488"/>
+      <text x="488" y="212" font-size="11" font-weight="700" fill="#ffffff" text-anchor="middle">2</text>
+      <path d="M 418 284 L 418 306 L 434 306 L 434 325" fill="none" stroke="#ea580c" stroke-width="1.8" marker-end="url(#arr-orange)"/>
+      <circle cx="426" cy="306" r="9.5" fill="#ea580c"/>
+      <text x="426" y="310" font-size="11" font-weight="700" fill="#ffffff" text-anchor="middle">3</text>
+      <path d="M 710 284 L 710 306 L 724 306 L 724 325" fill="none" stroke="#ea580c" stroke-width="1.4" stroke-dasharray="3,2" marker-end="url(#arr-orange)"/>
+      <path d="M 511 328 L 511 99" fill="none" stroke="#e11d48" stroke-width="1.8" stroke-dasharray="5,3" marker-end="url(#arr-rose)"/>
+      <circle cx="511" cy="306" r="9.5" fill="#e11d48"/>
+      <text x="511" y="310" font-size="11" font-weight="700" fill="#ffffff" text-anchor="middle">4</text>
+      <path d="M 803 328 L 803 99" fill="none" stroke="#e11d48" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#arr-rose)"/>
+    </svg>
+  </div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px 14px;padding:10px 16px 12px 16px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:12px;line-height:1.5;color:#334155;">
+    <div><span style="display:inline-block;width:16px;height:16px;line-height:16px;text-align:center;border-radius:50%;background:#0284c7;color:#fff;font-size:10.5px;font-weight:700;margin-right:5px;">1</span><strong>RAW 依赖</strong>：<code>_sched_to_fwd_event</code>，等元数据 H2D 写完再启动前向（不阻塞 CPU）。</div>
+    <div><span style="display:inline-block;width:16px;height:16px;line-height:16px;text-align:center;border-radius:50%;background:#0d9488;color:#fff;font-size:10.5px;font-weight:700;margin-right:5px;">2</span><strong>WAR 屏障</strong>：<code>shared_read_done</code>，共享输入搬完立刻放行 <code>schedule_stream</code> 准备下一轮。</div>
+    <div><span style="display:inline-block;width:16px;height:16px;line-height:16px;text-align:center;border-radius:50%;background:#ea580c;color:#fff;font-size:10.5px;font-weight:700;margin-right:5px;">3</span><strong>异步 D2H</strong>：采样完通知 <code>copy_stream</code> 拷贝结果，与下一步计算并行。</div>
+    <div><span style="display:inline-block;width:16px;height:16px;line-height:16px;text-align:center;border-radius:50%;background:#e11d48;color:#fff;font-size:10.5px;font-weight:700;margin-right:5px;">4</span><strong>错步同步</strong>：CPU 仅阻塞等待上一轮 <code>copy_done(t)</code>，此时 GPU 已在全速跑 Step t+1。</div>
+  </div>
+</div>
 
 从这张时序图可以直观看出整个 Overlap 架构的精髓：**CPU 每次阻塞等待的永远是“上一轮（Step $t$）”的 `copy_done(t)`，而此时“下一轮（Step $t+1$）”已经靠着显存里的 `publish → resolve` 接力在 `forward_stream` 上全速跑起来了！** 只要 CPU 后处理 + 组下一批的时间小于单步 GPU Forward 时间，`forward_stream` 上就不会出现哪怕 1 微秒的空泡。
 
@@ -328,14 +427,77 @@ SGLang 的解法非常硬核——在 `operations_strategy.py` 中直接按 SM �
 - 将计算流上 DeepGEMM 的最大并发 SM 数限制为 **`total_num_sms - DeepEPConfig.num_sms`**；
 - 由此实现**真正的空间多路复用（Spatial Multiplexing）**：通信流与计算流在同一微秒内瓜分 GPU 的 SM 并发推进：
 
-```text
-【Prefill TBO 时间线（DeepEP Normal Mode，双流 + SM 配额隔离）】
-Compute Stream (108 SMs): [A: Attn+Gate] [B: Attn+Gate] [A: MoE GEMM] [B: MoE GEMM] [A: Shared+Out] [B: Shared+Out]
-                                  │             │         ▲      │      ▲      │       ▲               ▲
-                                  ▼ (Event)     ▼ (Event) │      ▼      │      ▼       │               │
-DeepEP Comm Stream (24 SMs):      [A: Dispatch]───────────┘  [A: Comb]──┼──────┼───────┘               │
-                                                [B: Dispatch]───────────┘  [B: Combine]────────────────┘
-```
+<div style="margin:1.5em 0;border:1px solid #d0d7de;border-radius:8px;background:#ffffff;overflow:hidden;box-shadow:0 1px 3px rgba(16,24,40,0.06);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;">
+  <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:10px 16px;background:#f6f8fa;border-bottom:1px solid #d0d7de;">
+    <span style="font-size:13.5px;font-weight:600;color:#1f2328;">Prefill TBO 双微批流水线（DeepEP Normal Mode：双流并发 + SM 配额隔离）</span>
+    <span style="display:flex;flex-wrap:wrap;gap:12px;font-size:11.5px;color:#57606a;">
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#dbeafe;border:1px solid #2563eb;display:inline-block;"></span>Micro-batch A</span>
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#dcfce7;border:1px solid #16a34a;display:inline-block;"></span>Micro-batch B</span>
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#ffedd5;border:1px solid #ea580c;display:inline-block;"></span>DeepEP 通信</span>
+    </span>
+  </div>
+  <div style="overflow-x:auto;-webkit-overflow-scrolling:touch;padding:10px 12px 12px 12px;background:#ffffff;">
+    <svg viewBox="0 0 960 222" width="100%" style="min-width:740px;display:block;height:auto;" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="tbo-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2563eb"/>
+        </marker>
+        <marker id="tbo-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#16a34a"/>
+        </marker>
+      </defs>
+      <line x1="176" y1="22" x2="934" y2="22" stroke="#94a3b8" stroke-width="1.5"/>
+      <polygon points="934,18 944,22 934,26" fill="#94a3b8"/>
+      <text x="180" y="15" font-size="11" font-weight="600" fill="#64748b">时间轴 (单层 Transformer 内双微批交替推进)</text>
+      <rect x="6" y="38" width="948" height="66" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+      <rect x="6" y="140" width="948" height="72" rx="6" fill="#fff7ed" stroke="#fed7aa" stroke-width="1"/>
+      <line x1="172" y1="38" x2="172" y2="104" stroke="#cbd5e1" stroke-width="1"/>
+      <text x="16" y="66" font-size="12" font-weight="700" fill="#1e293b">Compute Stream</text>
+      <text x="16" y="85" font-size="10.5" fill="#475569">配额: 108 SMs (余量)</text>
+      <line x1="172" y1="140" x2="172" y2="212" stroke="#fed7aa" stroke-width="1"/>
+      <text x="16" y="170" font-size="12" font-weight="700" fill="#c2410c">DeepEP Comm Stream</text>
+      <text x="16" y="189" font-size="10.5" fill="#ea580c">配额: 24 SMs (num_sms)</text>
+      <rect x="182" y="47" width="122" height="48" rx="5" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+      <text x="243" y="68" font-size="11.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">A: Attn + Gate</text>
+      <text x="243" y="84" font-size="10" fill="#2563eb" text-anchor="middle">发起 Dispatch → Yield</text>
+      <rect x="308" y="47" width="122" height="48" rx="5" fill="#dcfce7" stroke="#16a34a" stroke-width="1.4"/>
+      <text x="369" y="68" font-size="11.5" font-weight="700" fill="#14532d" text-anchor="middle">B: Attn + Gate</text>
+      <text x="369" y="84" font-size="10" fill="#15803d" text-anchor="middle">与 A Dispatch 并行</text>
+      <rect x="434" y="47" width="122" height="48" rx="5" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+      <text x="495" y="68" font-size="11.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">A: MoE GEMM</text>
+      <text x="495" y="84" font-size="10" fill="#2563eb" text-anchor="middle">与 B Dispatch 并行</text>
+      <rect x="560" y="47" width="122" height="48" rx="5" fill="#dcfce7" stroke="#16a34a" stroke-width="1.4"/>
+      <text x="621" y="68" font-size="11.5" font-weight="700" fill="#14532d" text-anchor="middle">B: MoE GEMM</text>
+      <text x="621" y="84" font-size="10" fill="#15803d" text-anchor="middle">与 A Combine 并行</text>
+      <rect x="686" y="47" width="122" height="48" rx="5" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+      <text x="747" y="68" font-size="11.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">A: Shared + Out</text>
+      <text x="747" y="84" font-size="10" fill="#2563eb" text-anchor="middle">与 B Combine 并行</text>
+      <rect x="812" y="47" width="128" height="48" rx="5" fill="#dcfce7" stroke="#16a34a" stroke-width="1.4"/>
+      <text x="876" y="68" font-size="11.5" font-weight="700" fill="#14532d" text-anchor="middle">B: Shared + Out</text>
+      <text x="876" y="84" font-size="10" fill="#15803d" text-anchor="middle">收尾进入下一层</text>
+      <rect x="308" y="150" width="122" height="50" rx="5" fill="#ffedd5" stroke="#2563eb" stroke-width="1.5"/>
+      <text x="369" y="172" font-size="11.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">A: Dispatch</text>
+      <text x="369" y="188" font-size="10" fill="#c2410c" text-anchor="middle">NVLink / RDMA</text>
+      <rect x="434" y="150" width="122" height="50" rx="5" fill="#ffedd5" stroke="#16a34a" stroke-width="1.5"/>
+      <text x="495" y="172" font-size="11.5" font-weight="700" fill="#14532d" text-anchor="middle">B: Dispatch</text>
+      <text x="495" y="188" font-size="10" fill="#c2410c" text-anchor="middle">NVLink / RDMA</text>
+      <rect x="560" y="150" width="122" height="50" rx="5" fill="#ffedd5" stroke="#2563eb" stroke-width="1.5"/>
+      <text x="621" y="172" font-size="11.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">A: Combine</text>
+      <text x="621" y="188" font-size="10" fill="#c2410c" text-anchor="middle">聚合回传源卡</text>
+      <rect x="686" y="150" width="122" height="50" rx="5" fill="#ffedd5" stroke="#16a34a" stroke-width="1.5"/>
+      <text x="747" y="172" font-size="11.5" font-weight="700" fill="#14532d" text-anchor="middle">B: Combine</text>
+      <text x="747" y="188" font-size="10" fill="#c2410c" text-anchor="middle">聚合回传源卡</text>
+      <path d="M 294 95 L 294 120 L 318 120 L 318 147" fill="none" stroke="#2563eb" stroke-width="1.6" marker-end="url(#tbo-a)"/>
+      <path d="M 418 150 L 418 126 L 442 126 L 442 98" fill="none" stroke="#2563eb" stroke-width="1.6" marker-end="url(#tbo-a)"/>
+      <path d="M 544 95 L 544 120 L 568 120 L 568 147" fill="none" stroke="#2563eb" stroke-width="1.6" marker-end="url(#tbo-a)"/>
+      <path d="M 670 150 L 670 126 L 694 126 L 694 98" fill="none" stroke="#2563eb" stroke-width="1.6" marker-end="url(#tbo-a)"/>
+      <path d="M 426 95 L 426 114 L 448 114 L 448 147" fill="none" stroke="#16a34a" stroke-width="1.6" stroke-dasharray="4,2" marker-end="url(#tbo-b)"/>
+      <path d="M 552 150 L 552 132 L 574 132 L 574 98" fill="none" stroke="#16a34a" stroke-width="1.6" stroke-dasharray="4,2" marker-end="url(#tbo-b)"/>
+      <path d="M 678 95 L 678 114 L 700 114 L 700 147" fill="none" stroke="#16a34a" stroke-width="1.6" stroke-dasharray="4,2" marker-end="url(#tbo-b)"/>
+      <path d="M 802 150 L 802 126 L 824 126 L 824 98" fill="none" stroke="#16a34a" stroke-width="1.6" stroke-dasharray="4,2" marker-end="url(#tbo-b)"/>
+    </svg>
+  </div>
+</div>
 
 #### 2）Decode TBO：IBGDA 零 SM 占用 Hook + `tbo_delta_stages = 2` 错相流水
 
