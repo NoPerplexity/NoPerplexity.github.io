@@ -163,32 +163,54 @@ flowchart TB
 
 在《[SGLang 推理引擎调度主干解析](/2026/12/22/sglang-scheduler-core/)》第六节中，我们从算法视角介绍了 One-Batch-Ahead 流水线与 Future Token“先占坑、后填空”的思想。这一节我们下潜到 **`scheduler.py` 的 CUDA Stream 与 Event 层**，看 SGLang 如何在不引入任何数据竞争（Data Race）的前提下，让 CPU 调度、GPU 前向和 D2H 结果拷贝严丝合缝地咬合在一起。
 
-### 3.1 `event_loop_overlap` 的三流时间线
+### 3.1 `event_loop_overlap` 的三流协作全过程
 
-观察 `Scheduler.event_loop_overlap()` 的核心执行序，在稳态下（Step $t$ 刚发射、Step $t-1$ 待收尾），CPU 主线程与三条 GPU Stream 的时间轴如下：
+在看完整时间线之前，先用大白话明确图里反复出现的几个关键动作——它们各自负责把“上一轮算出的结果”无缝接力给“下一轮”：
 
-```text
-时间轴 ───────────────────────────────────────────────────────────────────────────▶
+| 动作名 | 运行位置 | 通俗含义（到底在干什么？） |
+| :--- | :--- | :--- |
+| **组 Batch + 元数据 H2D** | CPU + `schedule_stream` | CPU 乐观假设上一轮请求还没结束，提前给 Step $t+1$ 分配 KV 槽位、准备页表和长度元数据，异步拷到 GPU 共享输入区（此时还不知道上一轮吐了啥词，输入 token 先空着占坑）。 |
+| **`resolve`**（`resolve_forward_inputs`） | GPU `forward_stream` | **“显存原地填空”**。Step $t+1$ 正式开算前，直接在 GPU 显存里从 `FutureMap` 取出 Step $t$ 刚采样好的真实 token ID，填进 Step $t+1$ 的输入槽位（全程不经 CPU）。 |
+| **`Forward + Sample`** | GPU `forward_stream` | 执行模型整套 Transformer 前向传播（或回放 CUDA Graph）并采样出本轮新的 token ID。 |
+| **`publish`**（`future_map.publish`） | GPU `forward_stream` | **“把刚算出的新词挂上显存公告板”**。采样结束后，立刻把本轮新 token ID 和最新 `seq_lens` 写入 GPU 显存里的 `FutureMap` 表中，专供紧随其后的下一轮 `resolve` 原地读取。 |
+| **异步 D2H & `copy_done`** | GPU `copy_stream` | 把刚采样出的 token ID / logprobs 异步拷回 CPU 锁页内存，并在拷贝末尾打下一个 `copy_done` 完成事件，通知 CPU “结果已到，可以来拿”。 |
+| **WAR 屏障**（`shared_read_done`） | `forward_stream` → `schedule_stream` | **“防抢跑写脏”**。通知 `schedule_stream`：“Step $t+1$ 的共享输入已经被搬进私有区了，你可以放心为 Step $t+2$ 覆写共享缓冲区”。 |
 
-CPU 主线程:
-  [组 Batch t+1 (schedule_stream)]──[发射 Batch t+1 (forward_stream)]──[sync copy_done(t) + 后处理 t]──[组 Batch t+2]...
-                                         │                                        ▲
-                                         │ (1) _sched_to_fwd_event                │ (4) copy_done(t).synchronize()
-                                         ▼                                        │
-GPU schedule_stream:
-  [H2D 元数据/页表 t+1]──────────────────┼──(等 WAR Barrier t+1)──[H2D 元数据 t+2]─┤
-                                         │         ▲                              │
-                                         ▼         │ (2) shared_read_done(t+1)    │
-GPU forward_stream (同流严格 FIFO):
-  [=== Forward t + Sample t + publish ===][resolve(t+1) + Forward t+1 + publish ][resolve(t+2) + Forward t+2 ...]
-                                         │                                       │
-                                         │ (3) fwd->copy Event                   │
-                                         ▼                                       ▼
-GPU copy_stream:
-                                         [D2H token/logprobs t]─(copy_done t)    [D2H t+1]─(copy_done t+1)
+理清这六个动作后，再看 `Scheduler.event_loop_overlap()` 在稳态下的一轮完整三流协作时序：
+
+```mermaid
+sequenceDiagram
+    participant CPU as CPU 主线程
+    participant SS as schedule_stream<br/>(元数据 H2D)
+    participant FS as forward_stream<br/>(主计算 / FutureMap)
+    participant CS as copy_stream<br/>(结果异步 D2H)
+
+    Note over CPU,CS: 稳态前提：Step t 已排进 forward_stream，现在进入新一轮调度循环
+
+    par 阶段 1：GPU 跑 Step t，CPU 同步准备并异步提交 Step t+1
+        FS->>FS: Forward t + Sample t<br/>publish: 把 Step t 真实 token 写入显存 FutureMap
+        FS-->>CS: Event 通知 Step t 采样完成
+        CS->>CS: 异步 D2H 拷贝 Step t 结果<br/>末尾打下 copy_done(t)
+    and
+        CPU->>SS: 组 Batch t+1：提交元数据 H2D / 页表更新
+        SS-->>FS: (1) _sched_to_fwd_event (RAW)<br/>等元数据就绪再启动 Step t+1
+        CPU->>FS: 异步发射 Step t+1 全部指令（Host 瞬间返回）
+    end
+
+    par 阶段 2（核心重叠）：GPU 无缝跑 Step t+1，CPU 回头收 Step t 并准备 Step t+2
+        FS->>FS: resolve: 从 FutureMap 原地取 Step t 真实 token 填入输入
+        FS-->>SS: (2) shared_read_done (WAR)<br/>共享输入已拷走，放行 schedule_stream
+        FS->>FS: Forward t+1 + Sample t+1<br/>publish: 把 Step t+1 真实 token 写入 FutureMap
+        FS-->>CS: (3) Event 通知 Step t+1 采样完成
+        CS->>CS: 异步 D2H 拷贝 Step t+1 结果<br/>末尾打下 copy_done(t+1)
+    and
+        CS-->>CPU: (4) copy_done(t).synchronize()<br/>阻塞拿到 Step t 的真实 token
+        CPU->>CPU: 后处理 Step t（判 EOS/Stop、更新 RadixCache、推流）
+        CPU->>SS: 开始准备 Step t+2 元数据 H2D<br/>（受 WAR 屏障保护，绝不写脏 Step t+1）
+    end
 ```
 
-从这条时间轴上可以直观看出整个 Overlap 架构的精髓：**CPU 每次阻塞等待的永远是“上一轮（Step $t$）”的 `copy_done`，而此时“下一轮（Step $t+1$）”的完整前向图已经提前排进 `forward_stream` 跑起来了！** 只要 CPU 处理一轮的时间小于单步 GPU Forward 时间，GPU 的 `forward_stream` 上就不会出现哪怕 1 微秒的空泡。
+从这张时序图可以直观看出整个 Overlap 架构的精髓：**CPU 每次阻塞等待的永远是“上一轮（Step $t$）”的 `copy_done(t)`，而此时“下一轮（Step $t+1$）”已经靠着显存里的 `publish → resolve` 接力在 `forward_stream` 上全速跑起来了！** 只要 CPU 后处理 + 组下一批的时间小于单步 GPU Forward 时间，`forward_stream` 上就不会出现哪怕 1 微秒的空泡。
 
 ### 3.2 拆解四道核心同步边（源码级剖析）
 
