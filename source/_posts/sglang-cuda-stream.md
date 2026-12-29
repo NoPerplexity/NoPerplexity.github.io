@@ -3,6 +3,7 @@ title: "SGLang 中的 CUDA Stream 调度与多流并发设计"
 date: 2026-12-29 16:55:00
 categories:
   - LLM Inference
+  - Distributed Inference
 tags:
   - SGLang
   - CUDA
@@ -10,9 +11,22 @@ tags:
   - CUDA Graph
   - Overlap Scheduling
   - TBO
+  - HiCache
 ---
 
-> 本文为大纲占位，后续逐步补充 SGLang 中 CUDA Stream 的源码拆解与 Nsight Systems 实战分析。
+在现代 LLM 推理引擎中，仅靠把单个算子（FlashAttention、DeepGEMM、CUTLASS）卷到接近硬件屋顶线远远不够。端到端吞吐与延迟的真正杀手，往往藏在算子之外的**气泡（Bubble）**里：CPU 调度组批与元数据 H2D 拷贝、采样结果 D2H 回传、MoE 专家并行跨机 All-to-All 通信、长上下文下的 KV Cache 分层换入换出与 PD 分离传输。
+
+如果把所有这些任务一股脑丢进同一条 CUDA Stream，GPU 的 Tensor Core、Copy Engine 与 NVLink/RDMA 引擎就会彼此干等、串行排队。**CUDA Stream 与 CUDA Event 编排**正是 SGLang Runtime（SRT）把这些异构硬件流水线“拧成一股绳”的底层骨架。
+
+本文结合 SGLang（`python/sglang/srt/`）的真实工程实现，从底层机制到线上排障，系统拆解以下七个核心主题：
+
+1. **CUDA Stream 与 Event 基础回顾**：默认流陷阱、PyTorch 32 槽流池别名机制、三类同步原语对比，以及 `CUDACachingAllocator` 与 `record_stream()` 的跨流显存生命周期法则。
+2. **SGLang 中的多流架构全景**：全面梳理 `schedule_stream`、`forward_stream`、`copy_stream`、`alt_stream`、通信流与 HiCache 搬运流的职责划分与协作拓扑。
+3. **零开销重叠调度（Overlap Scheduling）中的 Stream 协作**：从底层流与 Event 视角拆解 `event_loop_overlap` 的三流流水线、RAW 依赖与两级 WAR Barrier 防冒险设计。
+4. **计算与通信重叠：TBO、SBO 与多流调度**：对比 Prefill TBO（双流 + SM 配额隔离）与 Decode TBO（IBGDA 零 SM 占用 Hook + 错相流水），以及小 Batch 下的单批双流重叠（SBO）。
+5. **CUDA Graph 捕获与多流约束**：非默认流禁令、Fork-Join 捕获传染机制、三大高频报错根因、Capture Mode 隔离以及 BCG 断点处的流收口约束。
+6. **KV Cache 异步传输与卸载中的 Stream 管理**：拆解 HiCache 双流双向 Fence、逐层加载事件（`LayerLoadingEvent`）与 PD 分离下的早期发送和释放门控。
+7. **常见坑点与 Profiling 调试方法**：盘点生产环境五大高频多流 Bug（隐式同步、漏调 `record_stream`、跨流共享状态死锁、多 Rank 步调分裂、SM/Hyper-Q 伪并发），并给出 Nsight Systems（`nsys`）五步看图诊断法。
 
 <!-- more -->
 
@@ -20,40 +34,522 @@ tags:
 
 ## 一、CUDA Stream 与 Event 基础回顾
 
-<!-- TODO: 默认流 vs 非默认流、Host-Device / Stream-Stream 同步（Event）、PyTorch CachingAllocator 与 record_stream -->
+在进入 SGLang 源码之前，必须把 CUDA 多流底层最容易踩坑的三个基石机制理清楚：**流队列语义与别名、跨流同步原语、缓存分配器的跨流生命周期**。
+
+### 1.1 CUDA Stream 的本质、默认流陷阱与 PyTorch 流池别名
+
+**CUDA Stream** 本质上是面向 GPU 的一条 **FIFO（先进先出）指令队列**：
+- **流内严格串行**：提交到同一条 Stream 的 Kernel 和 `cudaMemcpyAsync`，GPU 硬件保证按提交顺序依次执行，后一个算子天然可见前一个算子的显存写入结果。
+- **流间允许并发**：提交到不同 Stream 的任务彼此无序；只要 GPU 硬件资源允许（例如 SM 仍有空闲、或一条流占用 Tensor Core 计算而另一条流占用 DMA Copy Engine / NVLink / RDMA），硬件调度器（GigaThread Engine）即可将其真正重叠执行。
+
+工程中最核心的两条认知红线：
+
+1. **远离 Legacy Default Stream（Stream 0）**
+   - CUDA 传统的默认流（Stream 0）具有**隐式全局同步语义**：Stream 0 上的任务在启动前会等待所有未设 `cudaStreamNonBlocking` 的流全部排空，同时阻止其他阻塞流启动。只要代码里不小心把某个算子或拷贝丢进了 Stream 0，精心编排的多流流水线就会被一刀斩断。
+   - PyTorch 通过 `torch.cuda.Stream(priority=...)` 创建的都是 **Non-Blocking Stream**（底层调用 `cudaStreamCreateWithFlags(..., cudaStreamNonBlocking)`），不会与默认流发生隐式屏障。
+   - **关于流优先级（`priority`）**：数值越小优先级越高（例如 `-1` 高于 `0`）。但 CUDA 流优先级是**非抢占式（Non-Preemptive）**的——它只影响新 Thread Block 的调度优先顺序，无法中途打断一个已经占满全部 SM 的大 Kernel。
+
+2. **隐藏深坑：PyTorch 32 槽轮询流池与流别名（Stream Aliasing）**
+   - PyTorch C++ 底层（`c10/cuda/CUDAStream.cpp`）并不是每次 `torch.cuda.Stream()` 都调用驱动新建一条物理流，而是为每个优先级预维护一个固定大小的环形流池（默认 **32 条**物理流），按轮询索引依次派发。
+   - 这意味着：如果服务初始化阶段恰好创建过 32 个（或其整数倍）同优先级临时流，两条逻辑上完全独立的 `torch.cuda.Stream` 对象可能会拿到**同一个底层 `stream_id`**，导致多流重叠在无声无息中退化为单流串行！
+   - 这正是 SGLang 在 `scheduler.py` 初始化多流时必须显式校验 `self.schedule_stream.stream_id == self.forward_stream.stream_id` 并在发生别名冲突时重新抽取的原因。
+
+### 1.2 三类同步原语对比：切忌用 Host 同步替代 Stream 同步
+
+CUDA 同步的开销差距极大，核心区别在于**是否把 CPU（Host 线程）卡死等待 GPU**：
+
+| 同步原语 | 作用域 | 是否阻塞 CPU | 典型用途与性能特征 |
+| :--- | :--- | :--- | :--- |
+| **`torch.cuda.synchronize()`** | 整张 GPU（所有 Stream） | **是（全局卡死）** | 仅用于离线 Benchmark 计时或异常排障；推理热路径中调用会瞬间击穿所有多流重叠。 |
+| **`stream.synchronize()` / `event.synchronize()`** | 单条 Stream / 指定 Event | **是（局部等待）** | 等待某个必须由 CPU 消费的结果落地（例如 Overlap 模式下等待上一轮 `copy_done` 事件，以便 CPU 读取采样后的 token ID 判断 EOS）。 |
+| **`stream_b.wait_event(ev)` / `stream_b.wait_stream(stream_a)`** | Stream A → Stream B | **否（CPU 瞬间返回）** | **多流编排的核心积木**。CPU 仅向 GPU 指令队列写入一条依赖屏障便立刻返回继续发射后续算子，等待动作完全由 GPU 硬件异步完成。 |
+
+> **工程微优化：复用预创建 `CUDA Event` 替代 `wait_stream()`**
+> PyTorch 的 `dst.wait_stream(src)` 内部会在每次调用时临时创建一个 `Event`、`record(src)`、再 `dst.wait_event(ev)`。在推理主循环这种每秒数千次迭代的热路径上，反复创建/销毁 Event 会带来不必要的驱动开销。因此 SGLang 在 `scheduler.py` 中封装了 `_order_stream_after(dst_stream, src_stream, ev)`，复用预先分配好的持久 `Event` 对象（如 `self._sched_to_fwd_event`、`self._fwd_to_sched_event`），做到零额外对象分配。
+
+### 1.3 PyTorch `CUDACachingAllocator` 与 `record_stream()` 法则
+
+跨流编程中最阴险、最难排查的 Bug（不报错、偶发吐乱码）十有八九来自 **PyTorch 显存缓存分配器与跨流生命周期失配**。
+
+PyTorch 的 `CUDACachingAllocator` 默认只追踪张量的**分配流（Allocating Stream）**，并不会自动扫描全卡所有流来判断谁还在读这块显存。考虑下面这段极常见的跨流生产者-消费者代码：
+
+```python
+# 错误示范：缺少 record_stream() 导致跨流显存踩踏（Use-After-Free）
+with torch.cuda.stream(stream_a):
+    x = torch.empty((4096, 4096), device="cuda")  # 分配流 = stream_a
+    fill_kernel(x)
+    ev.record(stream_a)
+
+with torch.cuda.stream(stream_b):
+    stream_b.wait_event(ev)
+    consume_kernel(x)          # 仅向 stream_b 队列提交了指令，GPU 还没开始跑！
+
+del x  # CPU 立刻释放 Python 引用！分配器发现 stream_a 已用完 x，立刻将其归还空闲池！
+
+with torch.cuda.stream(stream_a):
+    y = torch.empty((4096, 4096), device="cuda")  # 极高概率复用 x 的同一块物理显存！
+    overwrite_kernel(y)        # stream_a 与 stream_b 并发：直接把 stream_b 正在读的 x 写脏！
+```
+
+**解法：调用 `x.record_stream(stream_b)`**。
+它的底层机制非常清晰：
+1. 在显存块（`Block`）的元数据里将 `stream_b` 记入关联流集合；
+2. 当 Python 引用计数归零触发释放时，分配器**不会立即把该块放回空闲池**，而是在所有登记过的非分配流（`stream_b`）上插入一个 `CUDA Event`；
+3. 直到后续分配器轮询确认该 `Event` 在 GPU 上真正执行完毕，这块显存才允许被重新分配。
+
+> **权衡提示**：`record_stream()` 虽然绝对安全，但因为依赖分配器延后轮询回收，在显存极其紧张的大激活张量场景下可能轻微推高显存峰值。因此 SGLang 在部分热路径上还会配合**显式双步环形保活引用（如 `batch_record_buf` 中的 `extra_keep_alive_refs`）**或精确的 **WAR Barrier Event** 来兼顾安全与显存紧致度。
 
 ---
 
 ## 二、SGLang 中的多流架构全景
 
-<!-- TODO: 梳理 SGLang Runtime（SRT）中各类 CUDA Stream 的创建、职责划分与交互关系 -->
+SGLang Runtime（SRT）遵循一条核心架构原则：**主计算绝不落在 Legacy Default Stream（Stream 0）上，所有控制面、计算面、结果回传、跨卡通信与 KV 搬运均通过职责分明的非默认流解耦，并以轻量级 CUDA Event 串联成有向无环图（DAG）。**
+
+下图展示了 SGLang 单卡 Worker 进程内各类 CUDA Stream 的拓扑协作全景：
+
+```mermaid
+flowchart TB
+    subgraph CTRL["控制面与调度准备"]
+        SCHED["schedule_stream<br/>元数据 H2D / 页表更新 / 权重更新"]
+    end
+
+    subgraph COMP["主计算与单层内并发"]
+        FWD["forward_stream<br/>ModelRunner 前向 / CUDA Graph / FutureMap 解析 / 采样"]
+        ALT["alt_stream (aux_stream)<br/>Shared Experts / SBO Combine-GEMM 重叠"]
+    end
+
+    subgraph COMM["分布式并行通信流"]
+        EP["DeepEP / NCCL Comm Stream<br/>TP AllReduce / EP Normal All-to-All"]
+        PP["pp_comm_stream (可选)<br/>PP Stage 间 Activation Send/Recv"]
+    end
+
+    subgraph IO["异步拷贝与 KV 传输流"]
+        COPY["copy_stream<br/>next_token_ids / logprobs 异步 D2H"]
+        HLOAD["HiCache host_to_device_stream<br/>L2 Host -> L1 GPU 逐层换入"]
+        HWRITE["HiCache device_to_host_stream<br/>L1 GPU -> L2 Host 异步卸载"]
+        PD["PD Disaggregation Transfer<br/>Mooncake / NIXL RDMA 后台发送"]
+    end
+
+    SCHED -->|"_sched_to_fwd_event (RAW)"| FWD
+    FWD -->|"shared_read_done_event (WAR)"| SCHED
+    FWD <-->|"Fork / Join Event (图内传染)"| ALT
+    FWD <-->|"Event / SM 分区隔离"| EP
+    PP -->|"record_stream + Event"| FWD
+    FWD -->|"Event"| COPY
+    COPY -->|"copy_done.synchronize()"| CPU["CPU Scheduler 后处理<br/>(EOS / RadixCache / Detokenizer)"]
+    HLOAD -->|"LayerLoadingEvent (逐层等待)"| FWD
+    FWD -->|"write_fence_stream / load_fence_stream"| HWRITE
+    FWD -->|"forward_done / indices_event"| PD
+```
+
+将各条核心流按创建位置、启用条件与核心职责整理如下表：
+
+| Stream 名称 | 创建与维护位置 | 启用条件 | 核心职责 | 关键同步关系 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`forward_stream`** | `model_runner.py` (`ModelRunner`) | 始终启用（支持 `SGLANG_PLB_STREAM_PRIORITY`） | 引擎唯一主计算流：承载 Prefill / Decode 前向、CUDA Graph 捕获与回放、`FutureMap` 原地解析与采样 | 等待 `schedule_stream`（RAW）；向 `schedule_stream` 发布 WAR 屏障；驱动 `copy_stream` 与 HiCache Fence |
+| **`schedule_stream`** | `scheduler.py` (`Scheduler`) | 开启 Overlap 提前调度时为独立流（带 `stream_id` 去重）；非 Overlap 时复用 `forward_stream` | 调度线程的 GPU 侧操作：元数据 H2D 准备、页表更新、请求状态更新、热更新权重（`weight_updater.py`） | 通过 `_sched_to_fwd_event` 喂给 `forward_stream`；受 `_apply_war_barrier` 约束不覆写未读共享输入 |
+| **`copy_stream`** | `scheduler.py` (`init_overlap`) | Overlap 模式与 PP 模式默认初始化 | 专用异步 D2H 拷贝流：将 `next_token_ids`、`logprobs` 等结果拷入 Pinned Host 内存 | 等待 `forward_stream` 完成后拷贝，打下 `copy_done` Event 供 CPU 下一轮阻塞读取 |
+| **`alt_stream` / `aux_stream`** | `model_runner.py` / `multi_stream_utils.py` / `single_batch_overlap.py` | 开启 CUDA Graph 且模型支持多流（如 MoE Shared Experts）或开启 SBO 时启用 | 单层内细粒度算子并发：并行执行 Shared Experts 与 Routed Experts，或 SBO 中 `down_gemm` 与 `combine` 重叠 | 通过 `events[0]` / `events[1]` 对 `forward_stream` 做标准 Fork-Join，自动被 CUDA Graph 传染捕获 |
+| **DeepEP / NCCL 通信流** | 通信后端（DeepEP / `ProcessGroupNCCL`） | 多卡 TP / EP / DP Attention 部署 | TP AllReduce、EP All-to-All Dispatch & Combine；Prefill TBO 下与主计算流按 SM 配额并行 | 通过 Event（Normal Mode）或零 SM 占用 IBGDA Hook（Low-Latency Mode）与 `forward_stream` 同步 |
+| **`pp_comm_stream`** | `scheduler_pp_mixin.py` | PP 并行且 `SGLANG_PP_COMM_OVERLAP=1` | 将跨流水线阶段的隐藏状态（`PPProxyTensors`）Send/Recv 从 `schedule_stream` 剥离 | 异步发送不阻塞下一微批前向；接收张量需 `record_stream(forward_stream)` 防缓存分配器提前复用 |
+| **HiCache 双流（`host_to_device` / `device_to_host`）** | `cache_controller.py` / `l2_transfer_engine` | 开启 `--enable-hierarchical-cache` | 专职 PCIe 方向的 L1 GPU ↔ L2 Host Pinned Memory 异步 KV 换入与写回 | 写回前等 `write_fence_stream`，换入前等 `load_fence_stream`；`forward_stream` 通过 `LayerLoadingEvent` 逐层等待 |
+
+> **为什么早期文档里常见 `tp_worker_overlap_thread.py`，而新版主干收拢到了单线程三流？**
+> 早期 SGLang 曾通过单独的 Python 后台线程（`TpModelWorkerClient`）异步发射 `forward_stream`，但多线程竞争 Python GIL、对象拷贝隔离以及与 Speculative Decoding / PP / HiCache 的状态同步复杂度极高。现代 SGLang 已演进为**单调度线程 + 三条异步 CUDA Stream（`schedule_stream` / `forward_stream` / `copy_stream`）+ `inflight_steps` 队列**的架构：充分利用 CUDA API 本身异步发射的特性，在单线程内既完全消除 GIL 竞争，又保留了完整的 One-Batch-Ahead 重叠能力。
 
 ---
 
 ## 三、零开销重叠调度（Overlap Scheduling）中的 Stream 协作
 
-<!-- TODO: forward_stream 与 copy_stream / 主循环如何通过 CUDA Event 实现 CPU 调度、D2H 拷贝与 GPU 计算的重叠 -->
+在《[SGLang 推理引擎调度主干解析](/2026/12/22/sglang-scheduler-core/)》第六节中，我们从算法视角介绍了 One-Batch-Ahead 流水线与 Future Token“先占坑、后填空”的思想。这一节我们下潜到 **`scheduler.py` 的 CUDA Stream 与 Event 层**，看 SGLang 如何在不引入任何数据竞争（Data Race）的前提下，让 CPU 调度、GPU 前向和 D2H 结果拷贝严丝合缝地咬合在一起。
+
+### 3.1 `event_loop_overlap` 的三流时间线
+
+观察 `Scheduler.event_loop_overlap()` 的核心执行序，在稳态下（Step $t$ 刚发射、Step $t-1$ 待收尾），CPU 主线程与三条 GPU Stream 的时间轴如下：
+
+```text
+时间轴 ───────────────────────────────────────────────────────────────────────────▶
+
+CPU 主线程:
+  [组 Batch t+1 (schedule_stream)]──[发射 Batch t+1 (forward_stream)]──[sync copy_done(t) + 后处理 t]──[组 Batch t+2]...
+                                         │                                        ▲
+                                         │ (1) _sched_to_fwd_event                │ (4) copy_done(t).synchronize()
+                                         ▼                                        │
+GPU schedule_stream:
+  [H2D 元数据/页表 t+1]──────────────────┼──(等 WAR Barrier t+1)──[H2D 元数据 t+2]─┤
+                                         │         ▲                              │
+                                         ▼         │ (2) shared_read_done(t+1)    │
+GPU forward_stream (同流严格 FIFO):
+  [=== Forward t + Sample t + publish ===][resolve(t+1) + Forward t+1 + publish ][resolve(t+2) + Forward t+2 ...]
+                                         │                                       │
+                                         │ (3) fwd->copy Event                   │
+                                         ▼                                       ▼
+GPU copy_stream:
+                                         [D2H token/logprobs t]─(copy_done t)    [D2H t+1]─(copy_done t+1)
+```
+
+从这条时间轴上可以直观看出整个 Overlap 架构的精髓：**CPU 每次阻塞等待的永远是“上一轮（Step $t$）”的 `copy_done`，而此时“下一轮（Step $t+1$）”的完整前向图已经提前排进 `forward_stream` 跑起来了！** 只要 CPU 处理一轮的时间小于单步 GPU Forward 时间，GPU 的 `forward_stream` 上就不会出现哪怕 1 微秒的空泡。
+
+### 3.2 拆解四道核心同步边（源码级剖析）
+
+要让上面这条三流流水线既快又不出错，必须精确守住四道依赖边界：
+
+#### 边 1：RAW 依赖（`schedule_stream` → `forward_stream`）
+在 `run_batch()` 中，调度器刚刚在 `schedule_stream` 上写完本轮的页表索引（`req_to_token_pool`）、序列长度及 H2D 元数据。切换到 `forward_stream_ctx` 启动模型前向之前，必须插入一条纯 GPU 侧的 **Read-After-Write** 屏障：
+
+```python
+# python/sglang/srt/managers/scheduler.py::run_batch (简化)
+with self.forward_stream_ctx:
+    # 纯 GPU 侧依赖：forward_stream 等 schedule_stream 写完元数据，Host 立即返回
+    _order_stream_after(
+        self.forward_stream,
+        self.schedule_stream,
+        self._sched_to_fwd_event,
+    )
+    # 在 forward_stream 上消费暂存输入，并从 FutureMap 原地 gather 上一步采样结果
+    self.resolve_forward_inputs(batch, self.future_map)
+
+    with self._forward_isolation(batch, overlap=True):
+        batch_result = self.active_worker.forward_batch_generation(batch)
+        # 将最新采样 token 与 seq_lens 发布到 GPU 侧 FutureMap
+        self.future_map.publish(future_indices, batch.seq_lens + 1)
+        # 触发 copy_stream 异步 D2H 回传
+        self._copy_result_to_cpu(batch_result, batch)
+```
+
+#### 边 2：同流 FIFO 接力（Step $t$ → Step $t+1$ 都在 `forward_stream`）
+为什么 Step $t+1$ 的 `resolve_forward_inputs` 既不用等 CPU、也不用额外插 Event 就能安全读到 Step $t$ 的真实 token，而且不会踩脏 Step $t$ 的 CUDA Graph 静态 Buffer？
+- 答案就是 **同一条 `forward_stream` 的严格 FIFO 属性**。
+- Step $t$ 的 `forward` → `sample` → `future_map.publish` 与 Step $t+1$ 的 `resolve_forward_inputs` → 静态缓冲 `copy_()` → `graph.replay()` 全部按序排在 `forward_stream` 上。GPU 硬件保证 Step $t$ 最后一个 Kernel 落盘后，才会执行 Step $t+1$ 的第一条拷贝与回填指令。
+
+#### 边 3：D2H 异步剥离（`forward_stream` → `copy_stream` → CPU）
+模型前向在 `forward_stream` 算完后，SGLang 并不直接同步拷贝回 CPU，而是通过 `_copy_result_to_cpu()` 交给独立的 `copy_stream`：
+1. `copy_stream` 通过 Event 等待 `forward_stream`（以及可能存在的 `side_stream_done`）完成采样；
+2. 在 `copy_stream_ctx` 中发起 `non_blocking=True` 的异步 D2H 拷贝至 Pinned Host Memory，并在末尾记录 `batch_result.copy_done` Event；
+3. **跨平台工程细节**：在 AMD ROCm/HIP 平台上，实测对极小的 `next_token_ids` 张量做跨流 Event 同步的驱动开销反而大于 D2H 本身，因此 SGLang 特判 `if _is_hip:` 直接留在 `forward_stream` 上发起 D2H，而在 NVIDIA CUDA 上走独立 `copy_stream` 以与下一步前向计算并行。
+4. CPU 直到下一轮在 `process_batch_result()` 中真正需要读取上一轮 token 判定 EOS/Stop 时，才调用 `step.result.copy_done.synchronize()`。
+
+#### 边 4：最容易被忽视的防线 —— WAR 屏障（`forward_stream` → `schedule_stream`）
+这是多流 Overlap 中最精妙的设计。思考一个 **Write-After-Read（WAR）冒险**：
+- CPU 发射完 Step $t$ 的 `forward_stream` 任务后立刻返回，紧接着就开始在 `schedule_stream` 上为 Step $t+1$ 组装数据、覆写调度器与 Worker 共享的输入缓冲或页表。
+- 此时 GPU 上的 `forward_stream` 可能才刚排到队尾，**还没来得及把 Step $t$ 的共享输入读走**！如果 `schedule_stream` 抢跑覆写，Step $t$ 就会读到 Step $t+1$ 的脏数据。
+
+如果粗暴地让 `schedule_stream` 每次都等整轮 `forward_stream` 跑完，那 `schedule_stream` 的 H2D 准备就无法与 `forward_stream` 的 80 层计算重叠了！SGLang 在 `scheduler.py::_apply_war_barrier()` 中采用了**两级自适应 WAR 屏障**：
+
+```python
+# python/sglang/srt/managers/scheduler.py::_apply_war_barrier
+def _apply_war_barrier(self):
+    if not self._war_barrier_enabled:
+        return
+    runner = self.active_worker.last_shared_read_runner
+    ev = runner.shared_read_done_event
+    runner.shared_read_done_event = None
+    if ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
+        # 【细粒度优化】仅等待“共享输入拷入私有缓冲/图静态区”完成，无需等整模型算完！
+        self.schedule_stream.wait_event(ev)
+    else:
+        # 【粗粒度兜底】等待整轮 forward_stream 结束
+        _order_stream_after(
+            self.schedule_stream, self.forward_stream, self._fwd_to_sched_event
+        )
+```
+
+- **细粒度模式（CUDA Graph Decode & 支持 `PRE_REPLAY` 的 Prefill 后端）**：在模型前向刚起步、把共享输入张量拷入 CUDA Graph 私有静态 Buffer 之后（甚至还没进入第 0 层 Transformer！），Runner 立刻在 `forward_stream` 上打下 **`shared_read_done_event`**。于是 `schedule_stream` 只需等待这短短几微秒，就能放心地与后续几十毫秒的 80 层前向计算并行准备 Step $t+1$！
+- **粗粒度兜底与特殊场景**：在未发布细粒度事件的 Eager 路径下，自动回退到整轮前向屏障；而在 RL 训练联合部署的 **`in_place` 暂停热更新权重** 场景下（如 `weight_updater.py`），由于权重在整轮前向的每一层都会被读取（而不仅仅是开头的 shared read），必须显式调用 **`wait_for_launched_forward()`**（即 `schedule_stream.wait_stream(forward_stream)`），否则热更新写入会直接踩脏正在前向计算中的模型权重！
+- **跨流临时张量保活**：对于只在某一轮被 `schedule_stream` 创建、交给 `forward_stream` 消费的临时张量（例如 Mixed Chunk 中的 `mix_running_indices`），SGLang 一方面在 `overlap_utils.py` 中显式调用 `tensor.record_stream(current_stream)`，另一方面通过两步环形槽位 `self.batch_record_buf` 暂存 `extra_keep_alive_refs`，双保险杜绝跨流 Use-After-Free。
 
 ---
 
-## 四、计算与通信重叠：Two-Batch Overlap（TBO）与多流调度
+## 四、计算与通信重叠：Two-Batch Overlap（TBO）、SBO 与多流调度
 
-<!-- TODO: DeepEP / All-to-All / AllReduce 通信流与计算流的双微批流水线编排与同步点设计 -->
+Overlap Scheduling 消灭了 **CPU-GPU 之间的气泡**；而在大规模 MoE + Expert Parallelism（EP）部署（如 DeepSeek-V3/R1/V4、Qwen3-MoE）下，GPU 内部最大的瓶颈变成了 **All-to-All（Dispatch / Combine）通信延迟**（详见《[Fused MoE、Grouped GEMM、DeepGEMM 与 DeepEP 全景解析](/2026/12/27/fused-moe-grouped-gemm-deepgemm/)》）。
+
+单 Batch 执行时，Attention → Gate → Dispatch → MoE GEMM → Combine 构成一条强串行依赖链，通信时计算单元全员空转。SGLang 针对大 Batch 和小 Batch 分别设计了 **Two-Batch Overlap（TBO）** 与 **Single-Batch Overlap（SBO）** 两套底层多流并发引擎。
+
+### 4.1 TBO 的核心思想：协程化阶段切分 + 双微批交替发射
+
+SGLang 的 TBO（`python/sglang/srt/batch_overlap/two_batch_overlap.py` 与 `operations.py`）将进入模型的单个 Batch 均分为两个微批 **Micro-batch A** 和 **Micro-batch B**，然后把每一层 Transformer 拆解为由 **`YieldOperation()`** 分隔的若干阶段（Stage），交由 `execute_overlapped_operations()` 像双协程一样交替驱动：
+
+```python
+# python/sglang/srt/batch_overlap/operations.py (核心调度骨架)
+for _ in range(delta_stage):
+    executor_a.next()          # 启动错相：A 先跑 delta_stage 个阶段
+
+for _ in range(executor_a.num_stages - delta_stage):
+    executor_a.next()          # A 跑完本阶段（通常是发起异步通信）后 Yield
+    executor_b.next()          # 立刻切给 B 跑计算阶段，与 A 的通信硬件重叠！
+
+for _ in range(delta_stage):
+    executor_b.next()          # 收尾：B 跑完剩余阶段
+```
+
+看似同样的协程框架，在 **Prefill** 和 **Decode** 两个阶段下，SGLang 底层的 CUDA Stream 与硬件并发模型**截然不同**！
+
+### 4.2 Prefill TBO vs Decode TBO：两种底层多流范式深度对比
+
+查看 `python/sglang/srt/batch_overlap/operations_strategy.py` 可以清晰看到两者的差异：
+
+| 维度 | Prefill TBO（DeepEP Normal Mode） | Decode TBO（DeepEP Low-Latency Mode） |
+| :--- | :--- | :--- |
+| **通信硬件机制** | NVLink + RDMA 高吞吐模式，需占用固定数量 SM 负责打包、路由与收发 | **NVSHMEM IBGDA**（GPU 直接敲网卡门铃），数据传输由 NIC 硬件后台完成，**零常驻 SM 占用** |
+| **底层流与同步机制** | **双流并发（Compute Stream + DeepEP Comm Stream）+ CUDA Event 同步** | **单计算流交替 + 异步 `recv_hook`（无需额外通信流占 SM）** |
+| **SM 配额隔离** | **必须隔离！** `deep_gemm_num_sms = total_num_sms - DeepEPConfig.num_sms` | **无需隔离**（`deep_gemm_num_sms = None`），计算算子可吃满 100% SM |
+| **阶段错相 `tbo_delta_stages`** | **`0`**（A/B 同层对称交替） | **`2`**（A 领先 B 两个阶段，精准错开 RDMA 往返窗口） |
+| **CUDA Graph 兼容性** | 常配合 BCG 或按 TBO 分桶静态化 | **完美兼容 Full CUDA Graph**（`TboCudaGraphRunnerPlugin` 预分配静态子批缓冲） |
+
+#### 1）Prefill TBO：双流并发 + SM 物理切分（防伪重叠）
+
+在 Prefill 阶段，最容易踩的一个坑叫**“逻辑双流、物理串行”**：你把 Micro-batch A 的 DeepEP Dispatch 提交到通信流，把 Micro-batch B 的 DeepGEMM 提交到计算流；但如果 DeepGEMM 启动了打满全卡 132 个 SM 的持久化 Grid，通信流的 Dispatch Kernel 就根本抢不到 SM，只能在硬件队列里干等 B 算完！
+
+SGLang 的解法非常硬核——在 `operations_strategy.py` 中直接按 SM 数量硬切：
+- 给 DeepEP 通信流预留 `DeepEPConfig.num_sms`（例如 H100/H800 上典型 20 ~ 24 个 SM）；
+- 将计算流上 DeepGEMM 的最大并发 SM 数限制为 **`total_num_sms - DeepEPConfig.num_sms`**；
+- 由此实现**真正的空间多路复用（Spatial Multiplexing）**：通信流与计算流在同一微秒内瓜分 GPU 的 SM 并发推进：
+
+```text
+【Prefill TBO 时间线（DeepEP Normal Mode，双流 + SM 配额隔离）】
+Compute Stream (108 SMs): [A: Attn+Gate] [B: Attn+Gate] [A: MoE GEMM] [B: MoE GEMM] [A: Shared+Out] [B: Shared+Out]
+                                  │             │         ▲      │      ▲      │       ▲               ▲
+                                  ▼ (Event)     ▼ (Event) │      ▼      │      ▼       │               │
+DeepEP Comm Stream (24 SMs):      [A: Dispatch]───────────┘  [A: Comb]──┼──────┼───────┘               │
+                                                [B: Dispatch]───────────┘  [B: Combine]────────────────┘
+```
+
+#### 2）Decode TBO：IBGDA 零 SM 占用 Hook + `tbo_delta_stages = 2` 错相流水
+
+Decode 阶段每次传输的数据量极小，如果为了通信白白割掉 24 个 SM，反而会拖慢本就吃紧的解码算子。因此 Decode TBO 采用 DeepEP Low-Latency 模式的 **`return_recv_hook=True`** 机制：
+- `op_dispatch_a` 在计算流上发射一个极短的发送 Kernel（触发 IBGDA RDMA Write），网卡接手后台搬运后 Kernel 立刻退出，返回一个轻量级 `recv_hook`；
+- 随后立刻 `YieldOperation()`，**同一条计算流**无缝切去执行另一个微批的 Attention / Shared Experts / MoE GEMM；
+- 间隔 `tbo_delta_stages = 2` 个阶段后，再切回来调用 `op_dispatch_b`（执行 `recv_hook` 轮询等待远端数据落地到静态接收区），此时 RDMA 传输早已在后台悄悄完成！
+
+> **TBO 均衡切分与 DP Rank 一致性铁律**
+> 1. **切分均衡**：如果按请求边界粗暴切分（比如 3 条请求长度分别为 `7003, 6928, 2453`），会切成 `7003 vs 9381`，快微批干等慢微批造成重叠窗口浪费。SGLang 通过 **Token 级均衡切分**（`compute_split_token_index`）尽量保证两个微批计算量 1:1 对称。
+> 2. **全 Rank 一致**：在 DP Attention + EP 场景下，`TboDPAttentionPreparer` 会在前向开始前对所有 DP Rank 做一次轻量全局同步（取 `min(local_can_run_tbo)` 并校验 `forward_mode` 一致），确保所有卡要么全员走 TBO、要么全员退回非 TBO，绝不出现部分卡切两批通信、部分卡切一批导致集体通信死锁。
+
+### 4.3 小 Batch 救星：Single-Batch Overlap（SBO）与单层内 `alt_stream` 并发
+
+当并发 Batch 很小（例如低延迟在线推理只有几个请求）时，把 Batch 劈成两半会导致单个 GEMM 的 `M` 维度腰斩，Tensor Core 利用率暴跌，TBO 反而变慢。此时 SGLang 启用 **Single-Batch Overlap（SBO，`single_batch_overlap.py`）** 与通用双流工具 **`maybe_execute_in_parallel`（`multi_stream_utils.py`）**：
+
+1. **Shared Experts 与 Routed Experts / Combine 双流并行**
+   在 DeepSeek 等带共享专家的 MoE 架构中，Shared Experts 的计算完全不依赖 Router 路由和 All-to-All Dispatch。SGLang 通过 `multi_stream_utils.py` 将其分叉到辅助流 `aux_stream`（`alt_stream`）并行执行：
+
+```python
+# python/sglang/srt/utils/multi_stream_utils.py::maybe_execute_in_parallel
+multi_stream = do_multi_stream() and aux_stream is not None
+if multi_stream:
+    events[0].record()             # 主流打点
+    result0 = fn0()                # 主流跑 Routed Experts / Combine
+
+    with torch.cuda.stream(aux_stream):
+        events[0].wait()           # 副流等待输入就绪（Fork）
+        result1 = fn1()            # 副流并发跑 Shared Experts
+        events[1].record()         # 副流打点
+    events[1].wait()               # 主流汇合（Join）
+```
+
+   注意源码中的关键工程约束：**`multi_stream` 仅在开启 CUDA Graph 时才默认激活**。原因很现实：Eager 模式下在 Python 层来回切流、打 Event 的 Host 发射开销可达几十微秒，很容易超过小算子并行省下来的时间；而一旦捕获进 CUDA Graph，整套 Fork-Join 退化为纯 GPU 硬件 DAG 边，几乎零 Host 开销！
+
+2. **算子级细粒度重叠：Down GEMM 与 Combine 双流流水**
+   在 `single_batch_overlap.py` 中，对于支持的后端（如 FlashInfer CuteDSL / Hopper DeepGEMM），SGLang 甚至实现了**算子内部瓦片级（Tile-level）双流重叠**：通过 `CombineOverlapArgs`（携带 `stream`、`wait_event`、`num_sms` 与设备端 `signal` 信号张量），让 `down_gemm` 每算完一批 `block_m` token 就向 `signal` 写入就绪标志；另一条流上并发启动的 `combine` Kernel 轮询 `signal`，不等整个 GEMM 全部结束就把先算完的 token 立刻发回源卡！
 
 ---
 
 ## 五、CUDA Graph 捕获与多流约束
 
-<!-- TODO: CUDA Graph Capture 下的非默认流要求、跨流 Event Fork/Join 依赖、显存池复用及分段捕获注意点 -->
+关于 SGLang 的两层 CUDA Graph 架构（Runner / Backend）、变长静态化与 Breakable CUDA Graph（BCG）原理，已在《[SGLang CUDA Graph 深度解析](/2026/12/29/sglang-cuda-graph/)》中全面拆解。本节聚焦**多流并发与 CUDA Graph 交互时的底层规则、传染机制与隐藏雷区**。
+
+### 5.1 为什么非默认流是硬性前提？
+
+CUDA 驱动明确规定：**严禁在 Legacy Default Stream（Stream 0）上调用 `cudaStreamBeginCapture`**。因为 Stream 0 承载着隐式全局同步契约，任何图外的第三方库或运行时隐式操作落到 Stream 0 都可能意外闯入捕获范围，彻底破坏图 DAG 的自封闭性。在 SGLang 中，所有 Decode / Prefill / EAGLE 的图捕获与回放均严格在独立的非默认流 **`forward_stream`** 上执行。
+
+### 5.2 Fork-Join 捕获传染机制与三大高频报错
+
+当模型内部使用 `alt_stream`（如 Shared Experts 并行或 SBO）或通信副流时，开发者**不需要**手动对每一条副流调用 `BeginCapture`。CUDA 驱动提供了一套自动的 **Event 传染（Stream Capture Propagation）**机制：
+
+```mermaid
+flowchart LR
+    A["forward_stream (主捕获流)<br/>op_A (Node A)"] -->|"ev_fork.record(forward_stream)"| B["forward_stream<br/>op_B (Routed/Combine)"]
+    A -->|"alt_stream.wait_event(ev_fork)<br/>【传染瞬间：alt_stream 自动进入捕获态】"| C["alt_stream (被传染支流)<br/>op_C (Shared Experts)"]
+    B --> D["forward_stream<br/>op_D (Residual Add)"]
+    C -->|"ev_join.record(alt_stream)<br/>forward_stream.wait_event(ev_join)<br/>【汇合收口：支流结束捕获】"| D
+```
+
+只要满足 **“从主流 Fork 出去、在 EndCapture 前 Join 回主流”**，单次 `graph.replay()` 就会把这张菱形 DAG 一次性交给 GPU，由硬件自动并发执行 `op_B` 和 `op_C`。反之，一旦违反拓扑封闭性，CUDA 驱动会立刻抛出以下三大高频错误：
+
+| CUDA 错误码 | 触发根因 | 典型踩坑场景与排查方向 |
+| :--- | :--- | :--- |
+| **`cudaErrorStreamCaptureUnsupported`** | 捕获期间出现了不允许入图的操作 | 隐式同步（`.item()`、`.nonzero()`、非 Pinned 拷贝）、传统 `cudaMalloc`、`empty_cache()`，或在未 Warmup 通信组时首次触发 NCCL 初始化 |
+| **`cudaErrorStreamCaptureUnjoined`** | 被传染的副流未在 `EndCapture` 前汇合回主捕获流 | 支流执行完忘记 `forward_stream.wait_event(ev_join)`；或者**汇合之后支流上又多发射了算子**；或者 BCG 断图边界前漏了 Join |
+| **`cudaErrorStreamCaptureIsolation`** | 捕获流与图外普通流发生了非法交叉依赖 | 捕获流去 `wait_event` 一条不属于本图的普通流（如后台 `schedule_stream` / HiCache 搬运流）的 Event，或反过来把图内 Event 传给图外流等待 |
+
+### 5.3 Capture Mode 线程隔离、Graph Pool 与 BCG 断点约束
+
+多流架构下还有三个实战中极易中招的深水区：
+
+1. **后台线程与 `cudaStreamCaptureMode` 冲突**
+   `cudaStreamBeginCapture` 支持三种模式：`Global`（全局禁令，捕获期间**同进程内任何其他线程**发起不安全 CUDA API 都会直接报错）、`ThreadLocal`（仅约束当前捕获线程）和 `Relaxed`。如果推理服务在运行期触发重捕获，而后台仍有 HiCache 搬运线程、LoRA 加载线程或 RDMA 发送线程在向同一块 GPU 提交流操作，采用 `Global` 模式会直接误杀后台线程。因此 SGLang 将绝大多数图捕获集中在服务启动初始化阶段（此时后台调度尚未启动），并在需要时通过线程局部隔离保证互不干扰。
+
+2. **多流下的 Graph Memory Pool 显存复用**
+   SGLang 遵循**“从大桶到小桶捕获、全桶共享同一 `graph_pool`”**原则。在同张图的 Fork-Join 支流上分配的临时张量，同样由该 `graph_pool` 接管——但前提是支流与主流之间存在明确的 Event 偏序关系，防止两个并行分支的中间激活被错误复用到同一物理块。更重要的是，图外分配给多流共享的输入张量（未纳入 `graph_pool`）必须由 Runner 持有强引用直至服务退出，且每次 Replay 前只能通过同址 `copy_()` 刷新。
+
+3. **BCG（Breakable CUDA Graph）断点处的流收口**
+   在 Prefill 默认后端 **BCG** 中，遇到 `@eager_on_graph` 算子（如动态变长 Attention 或 DeepEP Normal 通信）时会原地 `EndCapture`、跑完 Eager 再开启下一段 `BeginCapture`。**工程铁律：任何 `@eager_on_graph` 断点之前，所有 Fork 出去的 `alt_stream` 支流必须已经完成 Join 收口回 `forward_stream`**，否则 `EndCapture` 会瞬间触发 `cudaErrorStreamCaptureUnjoined`。
+
+4. **顺带一提：PDMux 多路复用中的“多流≠空间并发”陷阱**
+   在 SGLang 的 PDMux（单卡混跑 Prefill 流与 Decode 流）探索中，如果只是简单把 Prefill 和 Decode 丢进两条普通 CUDA Stream，由于 Prefill Kernel 瞬间打满全部 SM，Nsight Systems 上看到的依然是串行交替。即便引入 NVIDIA Green Context 对 SM 进行物理分区，每次动态切换 SM 分区组（stream-group switching）时也不可避免地需要同步两条流，因此工程上必须在**分区切换频率**与 **Decode 尾延迟干扰**之间做精细权衡（如调节 `split_forward_token_budget` 与 `sm_group_num`）。
 
 ---
 
 ## 六、KV Cache 异步传输与卸载中的 Stream 管理
 
-<!-- TODO: HiCache（H2D/D2H 异步换入换出）与 PD 分离场景下 KV 传输流与计算流的解耦 -->
+当上下文长度迈向 128K ~ 1M tokens、或系统演进为 **PD 分离（Prefill-Decode Disaggregation）** 架构时，KV Cache 的搬运量可达数 GB 甚至数十 GB。如何让 **PCIe（H2D/D2H）** 与 **RDMA 网络传输** 和 **GPU 主计算流**彻底解耦且不产生读写脏数据，是 SGLang 存储与网络侧多流设计的核心命题。
+
+### 6.1 HiCache 分层缓存的双流搬运与逐层流水（`cache_controller.py`）
+
+SGLang 的 **HiCache** 构建了 `L1 GPU HBM ↔ L2 Host Pinned DRAM ↔ L3 分布式存储（如 3FS / Mooncake Store）` 的三级 KV 缓存体系。在 L1 与 L2 之间，HiCache 维护了两条独立的 PCIe DMA 搬运流：
+
+- **`device_to_host_stream`（Write Stream）**：负责 Write-Back / Write-Through，将 GPU 刚算完的前缀或冷 KV 异步卸载至 Host 内存。
+- **`host_to_device_stream`（Load Stream）**：负责 Load-Back，将命中的历史前缀 KV 从 Host 异步拉回 GPU KV Pool。
+
+两条搬运流与主计算流 `forward_stream` 之间，存在三套极其精密的同步设计：
+
+```mermaid
+flowchart LR
+    subgraph GPU_FWD["forward_stream (主计算流)"]
+        F1["Step t Prefill / Decode<br/>写入 KV 到 GPU Pool"]
+        F2["Step t+1 Layer 0 Attention"]
+        F3["Step t+1 Layer 1 Attention"]
+        F1 --> F2 --> F3
+    end
+
+    subgraph HICACHE_W["device_to_host_stream (卸载流)"]
+        W1["异步 D2H 卸载 Step t KV<br/>(与 Step t+1 计算完全重叠)"]
+    end
+
+    subgraph HICACHE_L["host_to_device_stream (换入流)"]
+        L0["异步 H2D 加载 Layer 0 KV"]
+        L1["异步 H2D 加载 Layer 1 KV"]
+        L0 --> L1
+    end
+
+    F1 -->|"write_fence_stream.wait"| W1
+    L0 -->|"LayerLoadingEvent[0]"| F2
+    L1 -->|"LayerLoadingEvent[1]"| F3
+```
+
+1. **双向 Fence 防止跨流读写冒险**
+   - **Write Fence（防拷出半成品）**：在 Overlap 模式下，当调度器在 CPU 侧将某段前缀标记为“可写回 Host”时，`forward_stream` 上真正往显存写 KV 的 Kernel 可能还在排队执行！因此调度器在初始化时将 `cache_controller.write_fence_stream = self.forward_stream`，每次启动 D2H 写回前执行：
+     `self.l2_transfer_engine.device_to_host_stream.wait_stream(self.write_fence_stream)`
+     这样既保证绝不拷出未算完的半成品 KV，又允许**后续 Step $t+1$ 的 `forward_stream` 计算与本次 D2H 卸载完全并发**！
+   - **Load Fence（防提前覆写回收页）**：同理，当 `host_to_device_stream` 准备把历史 KV 加载进刚刚从空闲池分配出来的 GPU 物理页时，这些被回收的页可能还在被排在 `forward_stream` 队列里的上一步计算读取。通过 `load_fence_stream = self.forward_stream` 设立屏障，杜绝 Load 踩脏上一步计算。
+
+2. **Layer-by-Layer 逐层流水换入（`LayerLoadingEvent`）**
+   如果一个长请求命中了 64K token 的 Host KV Cache，全部拉回 GPU 可能需要几十毫秒。等待全部 80 层搬完再算第 0 层会白白浪费这段时间。
+   HiCache 引入了按层粒度的 **`LayerLoadingEvent`**（内置 3 组环形缓冲事件池 `num_counters = 3` 以支撑多步流水）：
+   - `host_to_device_stream` 按层顺序执行 H2D 拷贝，每搬完第 $L$ 层就立刻 `load_events[L].record()`；
+   - `forward_stream` 提前发车！在执行到第 $L$ 层 Attention 前，只需调用 `current_stream().wait_event(load_events[L])`。
+   - 结果：当 GPU 正在算第 $L$ 层 Attention 与 MLP 时，PCIe DMA 引擎已经在后台同步搬运第 $L+1, L+2$ 层的 KV，把大部分 H2D 传输延迟彻底隐藏在计算时间之下。
+
+3. **锁页内存红线（Pinned Memory Only）**
+   `cache_controller.py` 中专门有一条血泪注释：哪怕只是把几 KB 的页表索引张量 `host_indices` 传给 GPU，如果它是一个普通的 **Pageable（可分页）CPU Tensor**，调用 `.to(device)` 时 CUDA 驱动会退化为**同步拷贝并强制排空当前流上的全部排队算子**！所有参与异步 H2D/D2H 的数据与索引缓冲都必须预先锁页（`pin_memory=True`）。
+
+### 6.2 PD 分离与 PP 流水线下的传输流解耦
+
+在《[PD 分离（Prefill-Decode Disaggregation）原理与工程实践](/2026/12/09/pd-disaggregation/)》中，我们从系统与网络视角分析了 Mooncake / NIXL 的跨机 RDMA KV 传输；落到单卡 Stream 层面，核心在于**让 RDMA 发送既不阻塞 P 节点继续算下一个 Chunk，也不让 RadixCache 提前覆写正在发送中的显存页**：
+
+1. **Chunk-by-Chunk 与 Prefix Early-Send（早发重叠）**
+   - 在 P 节点执行 Chunked Prefill 或命中部分 RadixCache 前缀时，无需等整个 Prompt 所有 Chunk 算完才启动网络传输。
+   - 对已命中的 Prefix，P 节点在 `run_batch()` 刚启动未命中后缀计算时就立即调用 `maybe_send_cached_prefix()`（同时校验 `load_pending` 防止 HiCache 刚触发的换入尚未完成，见 SGLang #44070）；
+   - 对新算完的每个 Chunk，P 节点在 `forward_stream` 上记录完成事件（`forward_done` / `indices_event`），将 Event 与待发页表索引交给后台传输引擎（Mooncake / NIXL）。后台线程等待该 Event 就绪后直接触发 GPUDirect RDMA Write，而 `forward_stream` 零停顿继续算下一个 Chunk。
+
+2. **释放门控（KV Release Gate）与 D 节点准入解耦**
+   - **P 侧防早释**：已提交异步 RDMA 发送的 KV 槽位会被挂入 `inflight_queue` 锁定引用计数，直到 RDMA 传输完成回调确认后才允许解锁回 RadixCache 参与驱逐。
+   - **D 侧防早读**：D 节点收到请求后先在 `prealloc_queue` 划好本地 KV 物理槽位，交由远端 P 节点直接 RDMA 写入；只有收到传输完成通知（`transfer_queue` 确认落地）后，才并入 `running_batch` 交由 `forward_stream` 启动 Decode。
+
+3. **PP 流水线通信流解耦（`SGLANG_PP_COMM_OVERLAP=1`）**
+   当 P 节点或超长上下文部署开启 Pipeline Parallelism（PP）时，默认跨 Stage 的激活值（`PPProxyTensors`）Send/Recv 会占用调度/主同步通道。开启 `SGLANG_PP_COMM_OVERLAP=1` 后，`scheduler_pp_mixin.py` 会启用专用的 **`pp_comm_stream`** 承载跨阶段张量通信，使微批 $k$ 的激活发送与微批 $k+1$ 的本阶段前向完全重叠——同时必须对 `recv_tensor_dict` 接收的代理张量严格做好跨流生命周期保护（详见下一节坑 2）。
 
 ---
 
 ## 七、常见坑点与 Profiling 调试方法
 
-<!-- TODO: 隐式全局同步（.item() / 同步拷贝）、未调用 record_stream 导致的显存踩踏、使用 Nsight Systems (nsys) 定位多流气泡 -->
+多流并发是把双刃剑：设计得当可以把 GPU 利用率拉到 95%+，但只要漏掉一个 Event 或一次 `record_stream`，就会引出最折磨人的**偶发吐乱码、随机死锁、伪并发掉速**。下面总结生产环境中最高频的五大雷区与 Nsight Systems 实战定位手法。
+
+### 7.1 生产环境五大高频多流 Bug 清单
+
+| 坑点类型 | 线上典型症状 | 底层根因 | 排查与根治手段 |
+| :--- | :--- | :--- | :--- |
+| **1. 隐式全局同步** | Nsys 里所有流在某时刻齐刷刷出现竖直红线断层，Overlap 彻底失效 | 热路径误写了 `.item()`、`.tolist()`、`torch.nonzero()`、布尔掩码索引 `x[mask]`、Pageable 张量 `.to(device)` 或 `empty_cache()` | 全部替换为异步 GPU 算子 + Pinned Memory + `copy_stream`；用 `nsys` 全局搜 `cudaStreamSynchronize` / `cudaDeviceSynchronize` |
+| **2. 漏调 `record_stream()`** | **不报任何 CUDA 错误**，高并发排队深时偶发输出乱码、甚至连续吐 Token 0（真实案例：SGLang PP Disagg #47613、#62167） | `stream_A`（如 `pp_comm_stream` / `schedule_stream`）分配张量给 `forward_stream` 读，Python 引用提前释放导致分配器将正在读的显存块复用给下一微批覆写 | 对跨流消费张量显式调用 `tensor.record_stream(consumer_stream)`，或使用延迟释放缓冲。**抓虫大杀器**：`PYTORCH_ALLOC_CONF=backend:cudaMallocAsync compute-sanitizer --tool memcheck --track-stream-ordered-races=all` |
+| **3. 跨流共享全局设备状态** | GPU 利用率卡死在 99% 但进程永久无响应（GPU Hang，真实案例：#50780） | Persistent Kernel / 自定义融合算子在设备端缓存全局 `grid_barrier` 计数器；当两条流并发启动该算子时，两批 CTA 互相污染同一个 barrier 计数器导致永久自旋死锁 | 禁止并发调用共享全局 barrier 的持久化算子；按流隔离计数器或强制串行屏障 |
+| **4. 多 Rank 异步流完成步调分裂** | TP / EP 集群高负载下随机永久死锁，各 Rank 堆栈卡在不同的 `Stream.synchronize`（真实案例：#57641、#42465） | 异步 LoRA 加载或异步 D2H 拷贝在 Rank 0 与 Rank 1 上完成先后差了半步，导致 Rank 0 准入请求跑 Prefill、Rank 1 跑 Decode，进入 NCCL AllReduce 永久互等 | **铁律：任何影响调度准入/分支决策的异步流完成状态，必须经过全 Rank 一致的轻量集体同步（如 AllReduce MIN）后再驱动决策** |
+| **5. 伪并发（有流无重叠）** | 代码开了多流，Nsys 里两条流的 Kernel 却依然首尾相接串行执行 | ① 主流大 Kernel 打满全部 SM 饿死副流；② 环境变量 **`CUDA_DEVICE_MAX_CONNECTIONS=1`** 导致硬件 Hyper-Q 退化为单队列产生 False Dependency；③ PyTorch 32 槽流池撞车别名 | ① 计算流限制 SM（如 `deep_gemm_num_sms`）；② 推理多流重叠场景下**切勿照搬 Megatron-LM 把 `CUDA_DEVICE_MAX_CONNECTIONS` 设为 1**（保持默认 8 或更高）；③ 校验 `stream_id` 去重 |
+
+### 7.2 Nsight Systems（`nsys`）多流 Profiling 实战指南
+
+排查多流问题绝不能靠“猜”，直接拉 **Nsight Systems（`nsys`）** 看硬件泳道是最权威的方式。
+
+#### 1）推荐采集命令（避免录制冷启动撑爆磁盘）
+
+在 SGLang 生产排查中，强烈推荐使用 `--capture-range=cudaProfilerApi` 搭配 SGLang 内置的 `/start_profile` 与 `/stop_profile` HTTP 接口，只精准抓取稳态推理的几十个迭代：
+
+```bash
+# 1. 启动 SGLang 服务（挂载 nsys，等待 profiler API 触发）
+nsys profile \
+  --trace=cuda,nvtx,osrt \
+  --cuda-graph-trace=node \
+  --capture-range=cudaProfilerApi \
+  --capture-range-end=stop \
+  --output=sglang_multistream_trace \
+  python3 -m sglang.launch_server \
+    --model-path <MODEL_PATH> \
+    --tp 8
+
+# 2. 待服务预热进入稳态压测后，触发精准采样（录 10~20 步即可）
+curl -X POST http://127.0.0.1:30000/start_profile
+sleep 3
+curl -X POST http://127.0.0.1:30000/stop_profile
+```
+
+> **必加参数：`--cuda-graph-trace=node`**
+> 不加此参数时，Nsys 里整张 CUDA Graph 只显示为一个黑盒条块，完全看不到图内 `forward_stream` 与 `alt_stream` 的 Fork-Join 并发结构，也无法定位图内具体哪个算子慢。加上 `--cuda-graph-trace=node` 后，图内每个 Kernel 节点与跨流依赖线都会完整展开（注意此选项会轻微增加 profiling 开销，勿用于绝对吞吐跑分）。
+
+#### 2）看图诊断五步法（Checklist）
+
+拿到 `.nsys-rep` 文件在 Nsight Systems GUI 打开后，按以下五步从下往上逐层排雷：
+
+1. **先扫 GPU `forward_stream` 泳道（找气泡）**
+   - 健康状态：相邻两次 Decode / Prefill 之间应当无缝紧贴（间隙 `< 50 µs`）。
+   - 异常信号：每步之间出现毫秒级空白 Gap → 鼠标拉框选中 Gap，向上对齐查看 **CPU 主线程与 CUDA API 泳道**，看是 CPU 调度耗时过长（超过了一步 GPU Forward 时间），还是触发了同步等待。
+2. **查 CUDA API 泳道（揪隐式同步）**
+   - 过滤检查是否存在意外的长耗时 `cudaStreamSynchronize`、`cudaDeviceSynchronize` 或同步 `cudaMemcpy`。
+   - 正常 Overlap 模式下，CPU 每步应仅在 `process_batch_result` 处短暂停留于上一轮的 `cudaEventSynchronize`（对应 `copy_done`）；如果此处等待耗时极长，说明上一轮 GPU 还没算完就被提前拦停（检查 `process_last_batch_early` 触发条件或是否退化成了非 Overlap）。
+3. **对照 Memory / Copy 泳道与 `copy_stream` / HiCache 泳道**
+   - 确认 `copy_stream` 的 D2H 拷贝条块在时间轴上与下一步 `forward_stream` 计算**上下并行重叠**；
+   - 开启 HiCache 时，确认 `host_to_device_stream` 的逐层 H2D 与 `forward_stream` 的逐层 Attention 呈阶梯状流水推进，而非整块搬完才起步计算。
+4. **审视 TBO / DeepEP 通信泳道与 SM 占用**
+   - 在 Prefill TBO 下，观察 DeepEP 通信流与计算流是否真正上下同时亮起。如果通信流 Kernel 虽然早早发射（Launch），但在硬件泳道上延迟很久才开始执行（Queued 状态拉得很长），重点核查 `deep_gemm_num_sms + DeepEPConfig.num_sms` 是否超过物理 SM 总数，以及是否误配了 `CUDA_DEVICE_MAX_CONNECTIONS=1`。
+5. **展开 CUDA Graph 节点检查 `alt_stream` 并发**
+   - 放大单层 MoE 区域，确认图内 Shared Experts 节点确实运行在独立的 `alt_stream` 泳道上并与 Routed Experts / Combine 并行，且结束后通过 Event 干净地汇合回 `forward_stream`。
+
+---
+
+## 附：核心源码入口与延伸阅读
+
+如果你想结合 SGLang 源码（`python/sglang/srt/`）逐行印证本文的每一条流与同步边，推荐按以下清单切入：
+
+| 专题方向 | SGLang 源码路径 | 核心关注符号 |
+| :--- | :--- | :--- |
+| **三流 Overlap 与 WAR Barrier** | `managers/scheduler.py` | `init_overlap`、`event_loop_overlap`、`run_batch`、`_order_stream_after`、`_apply_war_barrier`、`wait_for_launched_forward` |
+| **FutureMap 与跨流保活** | `managers/overlap_utils.py` | `resolve_forward_inputs`、`FutureRelayBuffers`、`record_stream` 保护 |
+| **单层内双流并发工具** | `utils/multi_stream_utils.py` | `maybe_execute_in_parallel`、`do_multi_stream` |
+| **TBO 双微批与阶段编排** | `batch_overlap/two_batch_overlap.py`<br/>`batch_overlap/operations.py`<br/>`batch_overlap/operations_strategy.py` | `execute_overlapped_operations`、`YieldOperation`、`TboDPAttentionPreparer`、`deep_gemm_num_sms` |
+| **SBO 单批双流重叠** | `batch_overlap/single_batch_overlap.py` | `SboFlags`、`CombineOverlapArgs`、`DownGemmOverlapArgs` |
+| **HiCache 双流与逐层事件** | `managers/cache_controller.py` | `LayerLoadingEvent`、`write_fence_stream`、`load_fence_stream`、`device_to_host_stream` |
+| **PP 通信流与 PD 早发** | `managers/scheduler_pp_mixin.py`<br/>`disaggregation/prefill.py` | `pp_comm_stream`、`SGLANG_PP_COMM_OVERLAP`、`maybe_send_cached_prefix` |
+
+**站内关联阅读：**
+- 《[SGLang 推理引擎调度主干解析：连续批处理、RadixAttention、显存管理与零开销重叠调度](/2026/12/22/sglang-scheduler-core/)》
+- 《[SGLang CUDA Graph 深度解析：从 Launch 瓶颈到 BCG、变长静态化、EP MoE 与重叠调度](/2026/12/29/sglang-cuda-graph/)》
+- 《[Fused MoE、Grouped GEMM、DeepGEMM 与 DeepEP 全景解析：从单卡融合算子到多机 FP8 推理](/2026/12/27/fused-moe-grouped-gemm-deepgemm/)》
+- 《[PD 分离（Prefill-Decode Disaggregation）原理与工程实践：KV 传输建模、异构重排、池化与 RDMA 网络](/2026/12/09/pd-disaggregation/)》
