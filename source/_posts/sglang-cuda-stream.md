@@ -107,40 +107,129 @@ SGLang Runtime（SRT）遵循一条核心架构原则：**主计算绝不落在 
 
 下图展示了 SGLang 单卡 Worker 进程内各类 CUDA Stream 的拓扑协作全景：
 
-```mermaid
-flowchart TB
-    subgraph CTRL["控制面与调度准备"]
-        SCHED["schedule_stream<br/>元数据 H2D / 页表更新 / 权重更新"]
-    end
-
-    subgraph COMP["主计算与单层内并发"]
-        FWD["forward_stream<br/>ModelRunner 前向 / CUDA Graph / FutureMap 解析 / 采样"]
-        ALT["alt_stream (aux_stream)<br/>Shared Experts / SBO Combine-GEMM 重叠"]
-    end
-
-    subgraph COMM["分布式并行通信流"]
-        EP["DeepEP / NCCL Comm Stream<br/>TP AllReduce / EP Normal All-to-All"]
-        PP["pp_comm_stream (可选)<br/>PP Stage 间 Activation Send/Recv"]
-    end
-
-    subgraph IO["异步拷贝与 KV 传输流"]
-        COPY["copy_stream<br/>next_token_ids / logprobs 异步 D2H"]
-        HLOAD["HiCache host_to_device_stream<br/>L2 Host -> L1 GPU 逐层换入"]
-        HWRITE["HiCache device_to_host_stream<br/>L1 GPU -> L2 Host 异步卸载"]
-        PD["PD Disaggregation Transfer<br/>Mooncake / NIXL RDMA 后台发送"]
-    end
-
-    SCHED -->|"_sched_to_fwd_event (RAW)"| FWD
-    FWD -->|"shared_read_done_event (WAR)"| SCHED
-    FWD <-->|"Fork / Join Event (图内传染)"| ALT
-    FWD <-->|"Event / SM 分区隔离"| EP
-    PP -->|"record_stream + Event"| FWD
-    FWD -->|"Event"| COPY
-    COPY -->|"copy_done.synchronize()"| CPU["CPU Scheduler 后处理<br/>(EOS / RadixCache / Detokenizer)"]
-    HLOAD -->|"LayerLoadingEvent (逐层等待)"| FWD
-    FWD -->|"write_fence_stream / load_fence_stream"| HWRITE
-    FWD -->|"forward_done / indices_event"| PD
-```
+<div style="margin:1.5em 0;border:1px solid #d0d7de;border-radius:8px;background:#ffffff;overflow:hidden;box-shadow:0 1px 3px rgba(16,24,40,0.06);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;">
+  <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:10px 16px;background:#f6f8fa;border-bottom:1px solid #d0d7de;">
+    <span style="font-size:13.5px;font-weight:600;color:#1f2328;">SGLang 单卡 Worker 多流架构全景（以 forward_stream 为核心的 Event DAG）</span>
+    <span style="display:flex;flex-wrap:wrap;gap:12px;font-size:11.5px;color:#57606a;">
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#dbeafe;border:1.5px solid #2563eb;display:inline-block;"></span>主计算核心</span>
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#e0f2fe;border:1px solid #0284c7;display:inline-block;"></span>控制面</span>
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#ffedd5;border:1px solid #ea580c;display:inline-block;"></span>并行通信</span>
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#dcfce7;border:1px solid #16a34a;display:inline-block;"></span>异步拷贝 / KV I/O</span>
+    </span>
+  </div>
+  <div style="overflow-x:auto;-webkit-overflow-scrolling:touch;padding:12px 12px 10px 12px;background:#ffffff;">
+    <svg viewBox="0 0 960 518" width="100%" style="min-width:760px;display:block;height:auto;" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arch-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0284c7"/>
+        </marker>
+        <marker id="arch-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0d9488"/>
+        </marker>
+        <marker id="arch-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#7c3aed"/>
+        </marker>
+        <marker id="arch-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#ea580c"/>
+        </marker>
+        <marker id="arch-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#16a34a"/>
+        </marker>
+        <marker id="arch-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+        </marker>
+      </defs>
+      <rect x="12" y="138" width="226" height="252" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1.2" stroke-dasharray="5,3"/>
+      <text x="24" y="158" font-size="11.5" font-weight="700" fill="#c2410c">分布式并行通信流</text>
+      <rect x="24" y="172" width="202" height="86" rx="6" fill="#ffffff" stroke="#ea580c" stroke-width="1.4"/>
+      <text x="125" y="194" font-size="12" font-weight="700" fill="#9a3412" text-anchor="middle">DeepEP / NCCL Stream</text>
+      <text x="125" y="214" font-size="10.5" fill="#475569" text-anchor="middle">TP AllReduce / EP All-to-All</text>
+      <text x="125" y="232" font-size="10" fill="#c2410c" text-anchor="middle">Prefill TBO 独占 num_sms</text>
+      <text x="125" y="247" font-size="10" fill="#c2410c" text-anchor="middle">Decode TBO 走零 SM IBGDA</text>
+      <rect x="24" y="280" width="202" height="94" rx="6" fill="#ffffff" stroke="#ea580c" stroke-width="1.4" stroke-dasharray="4,2"/>
+      <text x="125" y="303" font-size="12" font-weight="700" fill="#9a3412" text-anchor="middle">pp_comm_stream（可选）</text>
+      <text x="125" y="323" font-size="10.5" fill="#475569" text-anchor="middle">PP Stage 间 Activation</text>
+      <text x="125" y="340" font-size="10.5" fill="#475569" text-anchor="middle">异步 Send / Recv 解耦</text>
+      <text x="125" y="360" font-size="9.5" fill="#c2410c" text-anchor="middle">SGLANG_PP_COMM_OVERLAP=1</text>
+      <rect x="336" y="12" width="268" height="94" rx="8" fill="#f0f9ff" stroke="#7dd3fc" stroke-width="1.2" stroke-dasharray="5,3"/>
+      <text x="348" y="30" font-size="11" font-weight="700" fill="#0369a1">控制面与调度准备</text>
+      <rect x="348" y="38" width="244" height="58" rx="6" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.5"/>
+      <text x="470" y="61" font-size="13" font-weight="700" fill="#075985" text-anchor="middle">schedule_stream</text>
+      <text x="470" y="80" font-size="10.5" fill="#0369a1" text-anchor="middle">元数据 H2D · 页表更新 · 权重热更新</text>
+      <rect x="336" y="168" width="268" height="190" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="2.2"/>
+      <rect x="350" y="180" width="240" height="26" rx="13" fill="#2563eb"/>
+      <text x="470" y="197.5" font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">forward_stream（主计算核心）</text>
+      <text x="470" y="228" font-size="11.5" font-weight="600" fill="#1e3a8a" text-anchor="middle">ModelRunner 前向计算 / 采样</text>
+      <line x1="358" y1="242" x2="582" y2="242" stroke="#93c5fd" stroke-width="1"/>
+      <text x="470" y="264" font-size="10.8" fill="#1e40af" text-anchor="middle">• Full / Breakable CUDA Graph 捕获与回放</text>
+      <text x="470" y="286" font-size="10.8" fill="#1e40af" text-anchor="middle">• FutureMap 原地 resolve / publish 接力</text>
+      <text x="470" y="308" font-size="10.8" fill="#1e40af" text-anchor="middle">• 同流严格 FIFO（零气泡连续执行）</text>
+      <text x="470" y="336" font-size="10" font-weight="600" fill="#1d4ed8" text-anchor="middle">严禁落在 Legacy Default Stream (Stream 0)</text>
+      <rect x="336" y="416" width="268" height="90" rx="8" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2" stroke-dasharray="5,3"/>
+      <text x="348" y="434" font-size="11" font-weight="700" fill="#6d28d9">单层内细粒度并发</text>
+      <rect x="348" y="442" width="244" height="54" rx="6" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.4"/>
+      <text x="470" y="464" font-size="12.5" font-weight="700" fill="#5b21b6" text-anchor="middle">alt_stream (aux_stream)</text>
+      <text x="470" y="483" font-size="10.5" fill="#6d28d9" text-anchor="middle">Shared Experts 并行 · SBO Down-GEMM 重叠</text>
+      <rect x="716" y="12" width="232" height="494" rx="8" fill="#f0fdf4" stroke="#86efac" stroke-width="1.2" stroke-dasharray="5,3"/>
+      <text x="728" y="32" font-size="11.5" font-weight="700" fill="#15803d">异步结果回传与 KV 传输流</text>
+      <rect x="728" y="44" width="208" height="122" rx="6" fill="#ffffff" stroke="#16a34a" stroke-width="1.4"/>
+      <rect x="738" y="54" width="188" height="42" rx="5" fill="#ffedd5" stroke="#ea580c" stroke-width="1.2"/>
+      <text x="832" y="72" font-size="12" font-weight="700" fill="#9a3412" text-anchor="middle">copy_stream</text>
+      <text x="832" y="88" font-size="10" fill="#c2410c" text-anchor="middle">token / logprobs 异步 D2H</text>
+      <path d="M 832 96 L 832 115" fill="none" stroke="#475569" stroke-width="1.4" marker-end="url(#arch-slate)"/>
+      <text x="880" y="110" font-size="9.2" fill="#475569" text-anchor="middle">copy_done.sync()</text>
+      <rect x="738" y="118" width="188" height="38" rx="5" fill="#dcfce7" stroke="#16a34a" stroke-width="1.2"/>
+      <text x="832" y="135" font-size="11" font-weight="700" fill="#166534" text-anchor="middle">CPU Scheduler 后处理</text>
+      <text x="832" y="150" font-size="9.5" fill="#15803d" text-anchor="middle">判 EOS · 更新 RadixCache · 推流</text>
+      <rect x="728" y="186" width="208" height="172" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.4"/>
+      <text x="832" y="206" font-size="11.5" font-weight="700" fill="#0f766e" text-anchor="middle">HiCache 双流（PCIe L1 ↔ L2）</text>
+      <rect x="738" y="218" width="188" height="58" rx="5" fill="#ccfbf1" stroke="#0d9488" stroke-width="1.2"/>
+      <text x="832" y="238" font-size="11.5" font-weight="700" fill="#115e59" text-anchor="middle">host_to_device_stream</text>
+      <text x="832" y="255" font-size="10" fill="#0f766e" text-anchor="middle">L2 Host → L1 GPU 逐层换入</text>
+      <text x="832" y="269" font-size="9.5" fill="#0f766e" text-anchor="middle">受 load_fence_stream 保护</text>
+      <rect x="738" y="288" width="188" height="58" rx="5" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.2"/>
+      <text x="832" y="308" font-size="11.5" font-weight="700" fill="#075985" text-anchor="middle">device_to_host_stream</text>
+      <text x="832" y="325" font-size="10" fill="#0369a1" text-anchor="middle">L1 GPU → L2 Host 异步卸载</text>
+      <text x="832" y="339" font-size="9.5" fill="#0369a1" text-anchor="middle">Write-Back / Write-Through</text>
+      <rect x="728" y="378" width="208" height="114" rx="6" fill="#ffffff" stroke="#16a34a" stroke-width="1.4"/>
+      <text x="832" y="402" font-size="12" font-weight="700" fill="#166534" text-anchor="middle">PD 分离传输（RDMA）</text>
+      <text x="832" y="424" font-size="10.5" fill="#475569" text-anchor="middle">Mooncake / NIXL 传输引擎</text>
+      <text x="832" y="444" font-size="10" fill="#15803d" text-anchor="middle">Prefix 早发 / Chunk-by-Chunk</text>
+      <text x="832" y="464" font-size="10" fill="#15803d" text-anchor="middle">不阻塞 P 侧继续计算下一个 Chunk</text>
+      <text x="832" y="482" font-size="9.5" fill="#64748b" text-anchor="middle">inflight_queue 锁页直至发送完成</text>
+      <path d="M 422 96 L 422 164" fill="none" stroke="#0284c7" stroke-width="2" marker-end="url(#arch-blue)"/>
+      <rect x="326" y="120" width="90" height="28" rx="4" fill="#ffffff" stroke="#bae6fd" stroke-width="1"/>
+      <text x="371" y="133" font-size="9.5" font-weight="700" fill="#0369a1" text-anchor="middle">RAW Event</text>
+      <text x="371" y="144" font-size="8.8" fill="#0284c7" text-anchor="middle">_sched_to_fwd</text>
+      <path d="M 518 168 L 518 100" fill="none" stroke="#0d9488" stroke-width="2" marker-end="url(#arch-teal)"/>
+      <rect x="524" y="120" width="96" height="28" rx="4" fill="#ffffff" stroke="#99f6e4" stroke-width="1"/>
+      <text x="572" y="133" font-size="9.5" font-weight="700" fill="#0f766e" text-anchor="middle">WAR Barrier</text>
+      <text x="572" y="144" font-size="8.8" fill="#0d9488" text-anchor="middle">shared_read_done</text>
+      <path d="M 470 362 L 470 438" fill="none" stroke="#7c3aed" stroke-width="2" marker-start="url(#arch-purple)" marker-end="url(#arch-purple)"/>
+      <rect x="394" y="376" width="152" height="22" rx="4" fill="#ffffff" stroke="#ddd6fe" stroke-width="1"/>
+      <text x="470" y="391" font-size="10" font-weight="600" fill="#6d28d9" text-anchor="middle">Fork / Join Event（图内传染）</text>
+      <path d="M 230 215 L 332 215" fill="none" stroke="#ea580c" stroke-width="1.9" marker-start="url(#arch-orange)" marker-end="url(#arch-orange)"/>
+      <rect x="242" y="191" width="80" height="20" rx="4" fill="#ffffff" stroke="#fed7aa" stroke-width="1"/>
+      <text x="282" y="204.5" font-size="9.2" font-weight="600" fill="#c2410c" text-anchor="middle">Event / SM 隔离</text>
+      <path d="M 226 326 L 332 326" fill="none" stroke="#ea580c" stroke-width="1.8" stroke-dasharray="4,2" marker-end="url(#arch-orange)"/>
+      <rect x="242" y="302" width="80" height="20" rx="4" fill="#ffffff" stroke="#fed7aa" stroke-width="1"/>
+      <text x="282" y="315.5" font-size="9.2" font-weight="600" fill="#c2410c" text-anchor="middle">record_stream</text>
+      <path d="M 604 196 L 660 196 L 660 75 L 734 75" fill="none" stroke="#ea580c" stroke-width="1.9" marker-end="url(#arch-orange)"/>
+      <rect x="630" y="114" width="60" height="20" rx="4" fill="#ffffff" stroke="#fed7aa" stroke-width="1"/>
+      <text x="660" y="127.5" font-size="9.5" font-weight="600" fill="#c2410c" text-anchor="middle">采样 Event</text>
+      <path d="M 738 247 L 608 247" fill="none" stroke="#0d9488" stroke-width="1.9" marker-end="url(#arch-teal)"/>
+      <rect x="615" y="222" width="90" height="20" rx="4" fill="#ffffff" stroke="#99f6e4" stroke-width="1"/>
+      <text x="660" y="235.5" font-size="9" font-weight="600" fill="#0f766e" text-anchor="middle">LayerLoadingEvent</text>
+      <path d="M 604 316 L 734 316" fill="none" stroke="#0284c7" stroke-width="1.9" marker-end="url(#arch-blue)"/>
+      <rect x="615" y="292" width="90" height="20" rx="4" fill="#ffffff" stroke="#bae6fd" stroke-width="1"/>
+      <text x="660" y="305.5" font-size="9" font-weight="600" fill="#0369a1" text-anchor="middle">write_fence_stream</text>
+      <path d="M 604 344 L 660 344 L 660 432 L 724 432" fill="none" stroke="#16a34a" stroke-width="1.9" marker-end="url(#arch-green)"/>
+      <rect x="622" y="384" width="76" height="28" rx="4" fill="#ffffff" stroke="#bbf7d0" stroke-width="1"/>
+      <text x="660" y="397" font-size="9.2" font-weight="600" fill="#15803d" text-anchor="middle">forward_done</text>
+      <text x="660" y="408" font-size="8.8" fill="#16a34a" text-anchor="middle">indices_event</text>
+    </svg>
+  </div>
+</div>
 
 将各条核心流按创建位置、启用条件与核心职责整理如下表：
 
