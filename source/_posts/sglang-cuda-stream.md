@@ -639,13 +639,107 @@ CUDA 驱动明确规定：**严禁在 Legacy Default Stream（Stream 0）上调�
 
 当模型内部使用 `alt_stream`（如 Shared Experts 并行或 SBO）或通信副流时，开发者**不需要**手动对每一条副流调用 `BeginCapture`。CUDA 驱动提供了一套自动的 **Event 传染（Stream Capture Propagation）**机制：
 
-```mermaid
-flowchart LR
-    A["forward_stream (主捕获流)<br/>op_A (Node A)"] -->|"ev_fork.record(forward_stream)"| B["forward_stream<br/>op_B (Routed/Combine)"]
-    A -->|"alt_stream.wait_event(ev_fork)<br/>【传染瞬间：alt_stream 自动进入捕获态】"| C["alt_stream (被传染支流)<br/>op_C (Shared Experts)"]
-    B --> D["forward_stream<br/>op_D (Residual Add)"]
-    C -->|"ev_join.record(alt_stream)<br/>forward_stream.wait_event(ev_join)<br/>【汇合收口：支流结束捕获】"| D
-```
+<div style="margin:1.5em 0;border:1px solid #d0d7de;border-radius:8px;background:#ffffff;overflow:hidden;box-shadow:0 1px 3px rgba(16,24,40,0.06);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;">
+  <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:10px 16px;background:#f6f8fa;border-bottom:1px solid #d0d7de;">
+    <span style="font-size:13.5px;font-weight:600;color:#1f2328;">CUDA Graph 多流捕获传染（Fork-Join 合法闭环 vs 典型违规拓扑）</span>
+    <span style="display:flex;flex-wrap:wrap;gap:12px;font-size:11.5px;color:#57606a;">
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#dbeafe;border:1px solid #2563eb;display:inline-block;"></span>主捕获流</span>
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#ede9fe;border:1px solid #7c3aed;display:inline-block;"></span>被传染支流</span>
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#f1f5f9;border:1px dashed #94a3b8;display:inline-block;"></span>图外普通流</span>
+      <span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:10px;height:10px;border-radius:2px;background:#ffe4e6;border:1px solid #e11d48;display:inline-block;"></span>违规报错</span>
+    </span>
+  </div>
+  <div style="overflow-x:auto;-webkit-overflow-scrolling:touch;padding:12px 12px 12px 12px;background:#ffffff;">
+    <svg viewBox="0 0 960 392" width="100%" style="min-width:760px;display:block;height:auto;" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="fg-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2563eb"/>
+        </marker>
+        <marker id="fg-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#7c3aed"/>
+        </marker>
+        <marker id="fg-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0d9488"/>
+        </marker>
+        <marker id="fg-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#e11d48"/>
+        </marker>
+      </defs>
+      <rect x="8" y="8" width="944" height="224" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+      <rect x="20" y="18" width="234" height="22" rx="11" fill="#dcfce7" stroke="#86efac" stroke-width="1"/>
+      <text x="137" y="33" font-size="11" font-weight="700" fill="#166534" text-anchor="middle">合法闭环：Fork-Join 自动传染成单张 DAG</text>
+      <rect x="138" y="48" width="762" height="172" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.6" stroke-dasharray="6,4"/>
+      <rect x="108" y="56" width="94" height="20" rx="4" fill="#2563eb"/>
+      <text x="155" y="70" font-size="9.8" font-weight="700" fill="#ffffff" text-anchor="middle">BeginCapture</text>
+      <rect x="844" y="56" width="84" height="20" rx="4" fill="#2563eb"/>
+      <text x="886" y="70" font-size="9.8" font-weight="700" fill="#ffffff" text-anchor="middle">EndCapture</text>
+      <text x="20" y="108" font-size="11.5" font-weight="700" fill="#1d4ed8">forward_stream</text>
+      <text x="20" y="123" font-size="9.8" fill="#64748b">主捕获流</text>
+      <text x="20" y="182" font-size="11.5" font-weight="700" fill="#6d28d9">alt_stream</text>
+      <text x="20" y="197" font-size="9.8" fill="#64748b">被传染支流</text>
+      <rect x="158" y="88" width="128" height="44" rx="6" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+      <text x="222" y="107" font-size="11.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">op_A (Node A)</text>
+      <text x="222" y="123" font-size="9.8" fill="#1d4ed8" text-anchor="middle">前序输入 / Norm</text>
+      <rect x="424" y="88" width="184" height="44" rx="6" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+      <text x="516" y="107" font-size="11.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">op_B (Routed / Combine)</text>
+      <text x="516" y="123" font-size="9.8" fill="#1d4ed8" text-anchor="middle">与 op_C 在硬件上并发执行</text>
+      <rect x="742" y="88" width="136" height="44" rx="6" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+      <text x="810" y="107" font-size="11.5" font-weight="700" fill="#1e3a8a" text-anchor="middle">op_D (Node D)</text>
+      <text x="810" y="123" font-size="9.8" fill="#1d4ed8" text-anchor="middle">Residual Add 汇合</text>
+      <rect x="158" y="164" width="128" height="36" rx="18" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,2"/>
+      <text x="222" y="186" font-size="10" fill="#64748b" text-anchor="middle">尚未进入捕获态</text>
+      <rect x="424" y="160" width="184" height="44" rx="6" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.6"/>
+      <text x="516" y="179" font-size="11.5" font-weight="700" fill="#5b21b6" text-anchor="middle">op_C (Shared Experts)</text>
+      <text x="516" y="195" font-size="9.8" fill="#6d28d9" text-anchor="middle">被 Event 传染，自动录进同张图</text>
+      <rect x="742" y="164" width="136" height="36" rx="18" fill="#f0fdfa" stroke="#5eead4" stroke-width="1" stroke-dasharray="3,2"/>
+      <text x="810" y="186" font-size="10" font-weight="600" fill="#0f766e" text-anchor="middle">已收口，安全退出捕获</text>
+      <path d="M 286 110 L 420 110" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#fg-blue)"/>
+      <path d="M 608 110 L 738 110" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#fg-blue)"/>
+      <path d="M 286 122 L 348 122 L 348 182 L 420 182" fill="none" stroke="#7c3aed" stroke-width="2" marker-end="url(#fg-purple)"/>
+      <rect x="294" y="138" width="120" height="32" rx="4" fill="#ffffff" stroke="#c4b5fd" stroke-width="1"/>
+      <text x="354" y="151" font-size="9.5" font-weight="700" fill="#6d28d9" text-anchor="middle">① Fork 传染瞬间</text>
+      <text x="354" y="164" font-size="8.8" fill="#7c3aed" text-anchor="middle">alt.wait_event(ev_fork)</text>
+      <path d="M 608 182 L 676 182 L 676 122 L 738 122" fill="none" stroke="#0d9488" stroke-width="2" marker-end="url(#fg-teal)"/>
+      <rect x="614" y="138" width="120" height="32" rx="4" fill="#ffffff" stroke="#99f6e4" stroke-width="1"/>
+      <text x="674" y="151" font-size="9.5" font-weight="700" fill="#0f766e" text-anchor="middle">② Join 汇合收口</text>
+      <text x="674" y="164" font-size="8.8" fill="#0d9488" text-anchor="middle">fwd.wait_event(ev_join)</text>
+      <rect x="8" y="246" width="464" height="138" rx="8" fill="#fff1f2" stroke="#fda4af" stroke-width="1.2"/>
+      <text x="22" y="268" font-size="11.5" font-weight="700" fill="#be123c">违规 A：cudaErrorStreamCaptureUnjoined（支流未收口）</text>
+      <rect x="22" y="280" width="388" height="90" rx="6" fill="#ffffff" stroke="#e11d48" stroke-width="1.2" stroke-dasharray="5,3"/>
+      <rect x="34" y="290" width="76" height="28" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1.2"/>
+      <text x="72" y="308" font-size="10" font-weight="600" fill="#1e3a8a" text-anchor="middle">op_A</text>
+      <rect x="166" y="290" width="90" height="28" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1.2"/>
+      <text x="211" y="308" font-size="10" font-weight="600" fill="#1e3a8a" text-anchor="middle">op_B → op_D</text>
+      <rect x="166" y="332" width="110" height="28" rx="4" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.2"/>
+      <text x="221" y="350" font-size="10" font-weight="600" fill="#5b21b6" text-anchor="middle">alt_stream: op_C</text>
+      <path d="M 110 304 L 162 304" fill="none" stroke="#2563eb" stroke-width="1.4" marker-end="url(#fg-blue)"/>
+      <path d="M 110 310 L 136 310 L 136 346 L 162 346" fill="none" stroke="#7c3aed" stroke-width="1.4" marker-end="url(#fg-purple)"/>
+      <path d="M 256 304 L 386 304" fill="none" stroke="#2563eb" stroke-width="1.4" marker-end="url(#fg-blue)"/>
+      <path d="M 276 346 L 386 346" fill="none" stroke="#e11d48" stroke-width="1.8" stroke-dasharray="4,2" marker-end="url(#fg-rose)"/>
+      <text x="331" y="339" font-size="9.2" font-weight="700" fill="#be123c" text-anchor="middle">漏 Join 回主流!</text>
+      <rect x="392" y="294" width="70" height="62" rx="6" fill="#ffe4e6" stroke="#e11d48" stroke-width="1.5"/>
+      <text x="427" y="315" font-size="10" font-weight="700" fill="#be123c" text-anchor="middle">End</text>
+      <text x="427" y="329" font-size="10" font-weight="700" fill="#be123c" text-anchor="middle">Capture</text>
+      <text x="427" y="346" font-size="10.5" font-weight="700" fill="#e11d48" text-anchor="middle">✗ 报错</text>
+      <rect x="488" y="246" width="464" height="138" rx="8" fill="#fff1f2" stroke="#fda4af" stroke-width="1.2"/>
+      <text x="502" y="268" font-size="11.5" font-weight="700" fill="#be123c">违规 B：cudaErrorStreamCaptureIsolation（图内外非法交叉）</text>
+      <rect x="502" y="280" width="144" height="90" rx="6" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4,2"/>
+      <text x="574" y="300" font-size="10" font-weight="700" fill="#475569" text-anchor="middle">图外普通流</text>
+      <rect x="514" y="312" width="120" height="44" rx="5" fill="#ffffff" stroke="#64748b" stroke-width="1.2"/>
+      <text x="574" y="331" font-size="9.8" font-weight="600" fill="#334155" text-anchor="middle">schedule / HiCache</text>
+      <text x="574" y="346" font-size="9" fill="#64748b" text-anchor="middle">ev_ext.record()</text>
+      <rect x="742" y="280" width="196" height="90" rx="6" fill="#ffffff" stroke="#2563eb" stroke-width="1.3" stroke-dasharray="5,3"/>
+      <text x="840" y="298" font-size="9.8" font-weight="700" fill="#2563eb" text-anchor="middle">捕获区（Capture Scope）</text>
+      <rect x="760" y="312" width="160" height="44" rx="5" fill="#dbeafe" stroke="#2563eb" stroke-width="1.3"/>
+      <text x="840" y="331" font-size="10" font-weight="700" fill="#1e3a8a" text-anchor="middle">forward_stream</text>
+      <text x="840" y="346" font-size="9" fill="#1d4ed8" text-anchor="middle">wait_event(ev_ext)</text>
+      <path d="M 634 334 L 756 334" fill="none" stroke="#e11d48" stroke-width="2" stroke-dasharray="4,2" marker-end="url(#fg-rose)"/>
+      <rect x="652" y="318" width="84" height="32" rx="4" fill="#ffe4e6" stroke="#e11d48" stroke-width="1.2"/>
+      <text x="694" y="332" font-size="9.2" font-weight="700" fill="#be123c" text-anchor="middle">✗ 越界依赖</text>
+      <text x="694" y="344" font-size="8.6" fill="#e11d48" text-anchor="middle">破坏图封闭性</text>
+    </svg>
+  </div>
+</div>
 
 只要满足 **“从主流 Fork 出去、在 EndCapture 前 Join 回主流”**，单次 `graph.replay()` 就会把这张菱形 DAG 一次性交给 GPU，由硬件自动并发执行 `op_B` 和 `op_C`。反之，一旦违反拓扑封闭性，CUDA 驱动会立刻抛出以下三大高频错误：
 
