@@ -760,19 +760,23 @@ DeepSeek-V4.1-Flash 的底层注意力建立在 **MLA 演进形态（64 Q Heads 
 </div>
 {% endraw %}
 
-**全局 Main KV 与局部 SWA KV 如何混合？（联合 Softmax 与访问上限）**
+**全局 Main KV 与局部 SWA KV 如何混合？（Shared-KV 直接复用 + 联合 Softmax）**
 
-两者**不是**「分别算两次 Attention 再把输出相加」，而是利用两路 KV 向量格式完全一致（均为 1 个 KV 头 × 512 维，其中 448 维 Nope + 64 维 RoPE，且 K 与 V 共享同一份向量）的特性，**沿序列维拼进同一个 KV 池里，做一次「联合 Softmax（Joint Softmax）」**：
+两路 KV 的单条向量格式完全一致（均为 1 个 KV 头 × 512 维，其中前 448 维 Nope + 后 64 维 RoPE）。它们**既不需要再投影成独立的 K 和 V**，也**不是**「分别算两次 Attention 再相加」，而是直接沿序列维拼进同一个 KV 池 $C \in \mathbb{R}^{640 \times 512}$，做一次**原生 Shared-KV MQA-512 + 联合 Softmax**：
 
-1. **统一 KV 池与访问上限**：
-   $$KV_{\text{all}} = \text{Concat}\!\big(KV_{\text{global}}^{\text{Top-512}},\; KV_{\text{swa}}^{\text{128}}\big) \in \mathbb{R}^{640 \times 512}$$
-   无论上下文长到 4K 还是 1M，单层主注意力每步最多只访问 **$(512 + 128) \times 512$** 个元素——而且因为 **K 和 V 共享同一份 512 维向量**，只需读一遍（不需要像标准 MHA/GQA 那样把 K 和 V 分别读两遍）。
-2. **联合 Softmax + Attention Sink + 逆 RoPE**：
-   同一组 64 头 Query $q_t$ 对这最多 640 条 KV 算点积，并附带 1 个可学习的 **Attention Sink** 虚拟 logit 槽位，**一起做一次统一的 Softmax 归一化**再加权求和：
-   $$\text{Attn}(q_t) = \sum_{i \in \text{Top-512} \cup \text{SWA-128}} \text{Softmax}\!\big(s_i;\; \text{sink}\big) \cdot v_i$$
-   这样远景（全局 Top-512）与近景（局部 128 SWA）直接在同一次 Softmax 里自由竞争总和为 1 的权重，无需额外门控；输出后再对携带 RoPE 的 64 维做一次**逆 RoPE** 修正，消除 K/V 共享带来的绝对位置泄露。
+1. **统一 KV 池与访问上限（无需 K/V 升维投影）**：
+   $$C = \text{Concat}\!\big(KV_{\text{global}}^{\text{Top-512}},\; KV_{\text{swa}}^{\text{128}}\big) \in \mathbb{R}^{640 \times 512}$$
+   从 HBM 读出并反量化后，**直接拿这同一份 $C$ 既当 Key 又当 Value**（无 $W_{UK} / W_{UV}$ 升维矩阵）：
+   * **当 Key 算分数**：$S = \frac{Q \cdot C^T}{\sqrt{512}} \in \mathbb{R}^{64 \times 640}$（其中 $Q \in \mathbb{R}^{64 \times 512}$），再拼上 1 个可学习的 **Attention Sink** 虚拟 logit 槽位，**一起做一次联合 Softmax** 得到权重 $P \in \mathbb{R}^{64 \times 640}$，让远景（Top-512）与近景（128 SWA）自由竞争总和为 1 的概率；
+   * **当 Value 加权求和**：$O = P \cdot C \in \mathbb{R}^{64 \times 512}$。
+
+   因此无论上下文长到 4K 还是 1M，单层主注意力每步最多只访问 **$(512 + 128) \times 512$** 个元素，且只需读一遍（不像标准 MHA/GQA 那样把 K 和 V 分别读两遍）。
+2. **为什么必须配「逆 RoPE」与「分组低秩 O 投影」？**
+   * **64d 逆 RoPE 修正**：$C$ 的后 64 维为了当 Key 已施加 RoPE；当它直接充当 Value 混入输出 $O$ 时，会让 $O$ 的后 64 维带上绝对位置旋转，因此输出后需按当前位置 $t$ 做一次**反向旋转（Inverse RoPE）**还原相对位置性质。
+   * **分组低秩 O 投影（`o_groups=8, o_lora_rank=1024`）**：64 个头每头输出高达 512 维，拼接后达 $64 \times 512 = 32,768$ 维（是常规 128 维头的 4 倍），直接乘稠密 $W_O$ 代价过高，故分 8 组先压至 1024 维再映射回 $d = 5120$。
+   * **与 DeepSeek-V3（MLA）的区别**：V3 存的 512d 潜向量理论上需经 $W_{UK}, W_{UV}$ 还原为 K 和 V（推理时靠矩阵吸收绕开）；V4 / V4.1-Flash 则彻底省掉 $W_{UK}, W_{UV}$，直接以原生 Shared-KV MQA-512 计算。
 3. **GPU 算子实现（Online Softmax 零拷贝合并）**：
-   实际在 TileLang / FlashMLA 算子中不需要真的把两块显存拷贝拼接在一起，而是分别扫描 512 条全局 KV 和 128 条局部 SWA KV，通过 **Online Softmax（LogSumExp 合并局部最大值与分母）** 数学等价地完成同一次联合 Softmax。
+   实际在 TileLang / FlashMLA 算子中无需真的把两块显存拷贝拼接，而是分别扫描 512 条全局 KV 与 128 条局部 SWA KV，通过 **Online Softmax（LogSumExp 合并局部最大值与分母）** 数学等价地完成同一次联合 Softmax。
 
 ### 3.2 序列维度 2:1 无重叠压缩（Compressor）与 `ABCDE` 步进示例
 
