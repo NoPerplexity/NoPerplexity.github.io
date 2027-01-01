@@ -775,7 +775,11 @@ DeepSeek-V4.1-Flash 的底层注意力建立在 **MLA 演进形态（64 Q Heads 
 * **Indexer Q 与 Indexer K 怎么产生？**
   * **Indexer Q**（仅 8 个索引层：`L2, L8, L14, L20, L24, L28, L32, L36`）：直接复用主注意力的 1280 维低秩 $q_{\text{lora}}$，经 `indexer.wq_b`（`1280 → 32 × 128`）+ RoPE 生成 32 头 `Indexer Q`，同时用 `indexer.weights_proj`（`5120 → 32`）从隐藏状态 $h_t$ 生成 32 个头权重 $w_t$。
   * **Indexer K**（仅 4 个 Full 层：`L2, L8, L14, L20`）：CSA2 取消了 V4 独立的压缩路径，直接把 512 维 Main KV 经 `indexer.wk`（`512 → 128`）+ `indexer.k_norm` + RoPE 投影为 1 头 128 维 `Indexer K`（FP4 缓存，68 B/条）。
-  * **打分公式**：$I_{t, s} = \sum_{j=1}^{32} w_{t,j} \cdot \text{ReLU}\!\left(q_{t,j}^{\text{idx}} \cdot k_{s}^{\text{idx}}\right)$，选出得分最高的 Top-512。
+  * **32 头广播点积打分（Q 32 头共享 K 1 头）**：对当前 1 个 Query token 的 $Q_{\text{idx}} \in \mathbb{R}^{32 \times 128}$ 与历史 $S$ 条全局记录的 $K_{\text{idx}} \in \mathbb{R}^{S \times 128}$：
+    1. **广播矩阵乘**：将 1 份 $K_{\text{idx}}$ 共享给 32 个 Q 头做一次 GEMM，$\underbrace{Q_{\text{idx}}}_{[32,128]} \times \underbrace{K_{\text{idx}}^T}_{[128,S]} = A \in \mathbb{R}^{32 \times S}$；
+    2. **ReLU 截断负分**：$R = \text{ReLU}(A)$，防止无关头的负分抵消高相关头的匹配信号；
+    3. **32 头加权汇总**：$\underbrace{w_t^T}_{[1,32]} \times \underbrace{R}_{[32,S]} = I_t \in \mathbb{R}^{1 \times S}$，即 $I_{t, s} = \sum_{j=1}^{32} w_{t,j} \cdot \text{ReLU}\!\left(q_{t,j}^{\text{idx}} \cdot k_{s}^{\text{idx}}\right)$，最后在 $I_t$ 上取 **Top-512** 下标；
+    4. **为何极快**：每条历史只读 1 个 128d K（FP4 仅 68 B）即可喂给 32 个 Q 头复用（高算术强度、吃满 Tensor Core），且用 ReLU 替代 Softmax 省去了昂贵的 `exp` 与全局归约。
 * **全网 4 份全局 Main KV 的归属**：
   * `Main KV #1 / #2 / #3`（L2 / L8 / L14，2:1 压缩）**只在 Encoder 内部使用**（分别供 L2–7、L8–13、L14–19 共享；但 Decode 时新 token 仍需先跑完 Encoder 产出 $H_{20}(t)$，因此常驻 HBM）；
   * `Main KV #4`（L20 由 $H_{20}$ 投影，1:1 不压缩）供 **Decoder L20–39 全部 20 层共用**。
