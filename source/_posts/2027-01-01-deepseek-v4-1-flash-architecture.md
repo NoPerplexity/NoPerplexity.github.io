@@ -523,7 +523,10 @@ DeepSeek-V4.1-Flash 的语言主干由 **40 层因果 Transformer** 组成，均
 
 ## 二、子模块 1：因果编码器-解码器（CED）与 SWA 有界重放
 
-**解决什么问题？** 在长程 Agent 场景下，每轮都要向模型塞入大量历史对话、代码文件与工具返回，但只生成少量推理与调用指令。CED 让「读（Prefill）」与「写（Decode）」的计算深度解耦；SWA Bounded Replay 则避免了把每层 128 窗口的局部 KV 持久化到 SSD。
+**CED 全称为 Causal Encoder-Decoder（因果编码器-解码器）**。
+
+* **为什么强调“因果（Causal）”？** 传统的 Encoder-Decoder（如 T5、BART）采用**双向注意力**编码器，一旦多轮对话或 Agent 工具调用追加新输入，前面的编码状态全部失效，无法复用前缀缓存（Prefix Caching）。CED 的前 20 层 Encoder 严格采用**从左到右的因果掩码**，既保证了多轮增量 KV Cache 复用，又让后 20 层 Decoder 的全局 KV 直接从 Encoder 最终层输出 $H_{20}$ 投影生成。
+* **解决什么问题？** 在长程 Agent 场景下，每轮都要向模型塞入大量历史对话、代码文件与工具返回，但只生成少量推理与调用指令。CED 让「读（Prefill）」与「写（Decode）」的计算深度解耦；SWA Bounded Replay 则避免了把每层 128 窗口的局部 KV 持久化到 SSD。
 
 {% raw %}
 <div class="ds41-wrap">
@@ -611,14 +614,153 @@ DeepSeek-V4.1-Flash 的语言主干由 **40 层因果 Transformer** 组成，均
 
 ---
 
-## 三、子模块 2：压缩稀疏注意力 2（CSA2）、分层稀疏索引器与 FP4 KV Cache
+## 三、子模块 2：Attention 内部机制、CSA2 跨层复用与 FP4 KV Cache
 
-CSA2 在三个正交维度上叠加压缩：**序列维度**（Encoder 2:1 无重叠压缩）、**层维度**（Full / Reindex / Reuse 跨层共享 KV 与 Top-K 索引）、**数值精度维度**（FP4 E2M1 量化）。再加上 Decoder 中的 **分层稀疏索引器（Hierarchical Sparse Indexer）**，将长上下文的索引计算量锁死在常数上限。
+DeepSeek-V4.1-Flash 的底层注意力建立在 **MLA 演进形态（64 Q Heads 共享 1 个 512 维 KV 潜向量）+ 稀疏索引（CSA2）+ 局部滑动窗口（SWA）** 之上。下面先拆解单层 Attention 的内部计算结构，再看跨层复用与分层稀疏索引。
+
+### 3.1 单层 Attention 内部计算架构（基于官方 `config.json`）
+
+| 超参数 | 数值 | 说明 |
+| :--- | :--- | :--- |
+| `num_attention_heads` / `num_key_value_heads` | **64 / 1** | 64 个 Query 头**共享 1 个 KV 头**（吸收态 MLA / MQA-512 思路） |
+| `head_dim` / `qk_rope_head_dim` | **512 / 64** | 512 维共享 KV 潜向量 + 64 维解耦 RoPE（YaRN 16× 扩展至 1M） |
+| `q_lora_rank` | **1280** | Query 低秩压缩投影（$5120 \to 1280 \to 64 \times 576$） |
+| `o_groups` / `o_lora_rank` | **8 / 1024** | 分组低秩输出投影（64 头分 8 组压缩映射回 $d = 5120$） |
+| `index_n_heads` / `index_head_dim` / `index_topk` | **32 / 128 / 512** | 轻量级稀疏索引器规格，每步选出 Top-512 全局条目 |
+| `sliding_window` | **128** | 每层独立计算的局部滑动窗口长度 |
 
 {% raw %}
 <div class="ds41-wrap">
   <div class="ds41-title">
-    <strong>图 3：CSA2 三种静态模式、Decoder 分层稀疏索引器与 FP4 KV 压缩</strong>
+    <strong>图 3a：单层 CSA2 Attention 内部计算架构（共享 KV 潜向量 + 双路稀疏/局部注意力）</strong>
+    <span class="ds41-badge">64 Q Heads · 1 Shared KV Head (512d) · Low-Rank Q/O · Top-512 + SWA-128</span>
+  </div>
+  <svg class="ds41-svg" viewBox="0 0 960 410" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="arr-att-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+      </marker>
+      <marker id="arr-att-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+      </marker>
+      <marker id="arr-att-t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#0d9488"/>
+      </marker>
+      <marker id="arr-att-s" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+      </marker>
+    </defs>
+
+    <!-- Input hidden state -->
+    <rect x="14" y="156" width="110" height="86" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+    <text x="69" y="185" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">子层输入 h</text>
+    <text x="69" y="203" text-anchor="middle" font-size="10" fill="#475569">d = 5,120</text>
+    <text x="69" y="220" text-anchor="middle" font-size="9" fill="#64748b">经 mHC Pre +</text>
+    <text x="69" y="232" text-anchor="middle" font-size="9" fill="#64748b">RMSNorm</text>
+
+    <!-- Split arrows from Input -->
+    <path d="M 124 176 L 146 176 L 146 62 L 168 62" fill="none" stroke="#2563eb" stroke-width="1.6" marker-end="url(#arr-att-b)"/>
+    <line x1="124" y1="199" x2="168" y2="199" stroke="#059669" stroke-width="1.6" marker-end="url(#arr-att-g)"/>
+    <path d="M 124 222 L 146 222 L 146 346 L 168 346" fill="none" stroke="#0d9488" stroke-width="1.6" marker-end="url(#arr-att-t)"/>
+
+    <!-- Branch 1 (Top): Low-Rank Q Projection -->
+    <rect x="170" y="18" width="452" height="88" rx="9" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+    <text x="184" y="38" font-size="11.5" font-weight="700" fill="#1d4ed8">① Query 低秩投影（全部 40 层各自独立计算）</text>
+
+    <rect x="184" y="48" width="166" height="46" rx="6" fill="#ffffff" stroke="#60a5fa"/>
+    <text x="267" y="67" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e3a8a">降秩 q_lora_rank = 1280</text>
+    <text x="267" y="84" text-anchor="middle" font-size="9.5" fill="#2563eb">5120 → 1280 → RMSNorm</text>
+
+    <line x1="350" y1="71" x2="376" y2="71" stroke="#2563eb" stroke-width="1.5" marker-end="url(#arr-att-b)"/>
+
+    <rect x="378" y="48" width="230" height="46" rx="6" fill="#dbeafe" stroke="#3b82f6"/>
+    <text x="493" y="67" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e3a8a">升维至 64 Q Heads × (512 + 64)</text>
+    <text x="493" y="84" text-anchor="middle" font-size="9.5" fill="#1d4ed8">512d Nope 内容 + 64d RoPE（YaRN 16×）</text>
+
+    <!-- Branch 2 (Middle): Global Shared Latent KV + CSA2 Indexer -->
+    <rect x="170" y="120" width="452" height="168" rx="9" fill="#ecfdf5" stroke="#34d399" stroke-width="1.6"/>
+    <text x="184" y="140" font-size="11" font-weight="700" fill="#065f46">② 全局稀疏 KV 分支（仅 4 层 Full 投影；其余 34 层跳过投影直读缓存）</text>
+
+    <rect x="184" y="150" width="166" height="60" rx="6" fill="#ffffff" stroke="#10b981"/>
+    <text x="267" y="168" text-anchor="middle" font-size="10.5" font-weight="700" fill="#065f46">1 KV Head 共享潜向量</text>
+    <text x="267" y="184" text-anchor="middle" font-size="9.5" fill="#047857">512d Latent + 64d RoPE</text>
+    <text x="267" y="199" text-anchor="middle" font-size="9" fill="#64748b">Enc 2:1 压缩 / Dec 1:1 来自 H₂₀</text>
+
+    <line x1="350" y1="180" x2="376" y2="180" stroke="#059669" stroke-width="1.5" marker-end="url(#arr-att-g)"/>
+
+    <rect x="378" y="150" width="230" height="60" rx="6" fill="#d1fae5" stroke="#059669"/>
+    <text x="493" y="168" text-anchor="middle" font-size="10.5" font-weight="700" fill="#064e3b">FP4 E2M1 全局缓存（HBM）</text>
+    <text x="493" y="184" text-anchor="middle" font-size="9.5" fill="#065f46">每 16 通道 1× E4M3 Scale · 计算前反量化</text>
+    <text x="493" y="199" text-anchor="middle" font-size="9" font-weight="600" fill="#047857">所有 64 个 Q 头共享此单份潜向量</text>
+
+    <!-- Indexer sub-row inside Middle Branch -->
+    <rect x="184" y="220" width="424" height="56" rx="6" fill="#fffbeb" stroke="#f59e0b"/>
+    <text x="396" y="239" text-anchor="middle" font-size="10.5" font-weight="700" fill="#92400e">轻量级稀疏索引器（Indexer · 32 Heads × 128d）</text>
+    <text x="396" y="256" text-anchor="middle" font-size="9.5" fill="#b45309">Indexer K 直接由 Main KV 投影 · 与 Indexer Q 打分选出 Top-512 条目</text>
+    <text x="396" y="269" text-anchor="middle" font-size="9" fill="#92400e">（注：30 个 Reuse 层跳过索引器，直接复用前层选好的 Top-512 索引）</text>
+
+    <!-- Branch 3 (Bottom): Local SWA (128) -->
+    <rect x="170" y="302" width="452" height="88" rx="9" fill="#f0fdfa" stroke="#2dd4bf" stroke-width="1.5"/>
+    <text x="184" y="322" font-size="11.5" font-weight="700" fill="#0f766e">③ 局部滑动窗口分支（SWA · 全部 40 层各自独立投影）</text>
+
+    <rect x="184" y="332" width="194" height="46" rx="6" fill="#ffffff" stroke="#14b8a6"/>
+    <text x="281" y="351" text-anchor="middle" font-size="10.5" font-weight="700" fill="#115e59">本层独立局部 KV 投影</text>
+    <text x="281" y="368" text-anchor="middle" font-size="9.5" fill="#0f766e">基于本层隐藏状态 h 实时生成</text>
+
+    <line x1="378" y1="355" x2="404" y2="355" stroke="#0d9488" stroke-width="1.5" marker-end="url(#arr-att-t)"/>
+
+    <rect x="406" y="332" width="202" height="46" rx="6" fill="#ccfbf1" stroke="#0d9488"/>
+    <text x="507" y="351" text-anchor="middle" font-size="10.5" font-weight="700" fill="#115e59">最近 128 Tokens 全分辨率 KV</text>
+    <text x="507" y="368" text-anchor="middle" font-size="9.5" fill="#0f766e">仅临时驻留 HBM，不持久化至 SSD</text>
+
+    <!-- Arrows into Attention Core -->
+    <path d="M 622 71 L 644 71 L 644 150 L 664 150" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-att-b)"/>
+    <line x1="622" y1="204" x2="664" y2="204" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-att-g)"/>
+    <path d="M 622 355 L 644 355 L 644 258 L 664 258" fill="none" stroke="#0d9488" stroke-width="1.8" marker-end="url(#arr-att-t)"/>
+
+    <!-- Attention Core -->
+    <rect x="666" y="108" width="154" height="192" rx="10" fill="#eef2ff" stroke="#6366f1" stroke-width="1.6"/>
+    <text x="743" y="133" text-anchor="middle" font-size="12" font-weight="700" fill="#3730a3">双路联合注意力</text>
+    <text x="743" y="151" text-anchor="middle" font-size="10" fill="#4338ca">64 Heads × 512d</text>
+
+    <rect x="678" y="164" width="130" height="36" rx="5" fill="#ffffff" stroke="#10b981"/>
+    <text x="743" y="180" text-anchor="middle" font-size="10" font-weight="700" fill="#065f46">Top-512 全局稀疏</text>
+    <text x="743" y="194" text-anchor="middle" font-size="9" fill="#047857">跨层共享 KV 潜向量</text>
+
+    <rect x="678" y="208" width="130" height="36" rx="5" fill="#ffffff" stroke="#14b8a6"/>
+    <text x="743" y="224" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">128 局部 SWA</text>
+    <text x="743" y="238" text-anchor="middle" font-size="9" fill="#115e59">本层专属近邻 KV</text>
+
+    <rect x="678" y="252" width="130" height="32" rx="5" fill="#e0e7ff" stroke="#818cf8"/>
+    <text x="743" y="272" text-anchor="middle" font-size="9.5" font-weight="700" fill="#312e81">+ Attention Sink 槽</text>
+
+    <!-- Arrow -> Grouped Low-Rank O Proj -->
+    <line x1="820" y1="204" x2="844" y2="204" stroke="#475569" stroke-width="1.8" marker-end="url(#arr-att-s)"/>
+
+    <!-- O Projection -->
+    <rect x="846" y="128" width="102" height="152" rx="9" fill="#0f172a"/>
+    <text x="897" y="158" text-anchor="middle" font-size="11.5" font-weight="700" fill="#ffffff">分组低秩</text>
+    <text x="897" y="176" text-anchor="middle" font-size="11.5" font-weight="700" fill="#ffffff">O 投影</text>
+    <rect x="856" y="190" width="82" height="44" rx="5" fill="#1e293b"/>
+    <text x="897" y="208" text-anchor="middle" font-size="9.5" fill="#93c5fd">8 Groups</text>
+    <text x="897" y="224" text-anchor="middle" font-size="9.5" fill="#93c5fd">rank=1024</text>
+    <text x="897" y="256" text-anchor="middle" font-size="9.5" fill="#cbd5e1">→ d = 5,120</text>
+    <text x="897" y="270" text-anchor="middle" font-size="9" fill="#94a3b8">送入 mHC Post</text>
+  </svg>
+  <div class="ds41-caption">关键辨析：「复用 KV」是指 Reuse/Reindex 层对<strong>全局 Main KV 完全不做 K/V 投影</strong>（无投影参数也不缓存），直接读取前一个 Full 层的 512d 共享潜向量；而每层的 <strong>Main Q</strong> 与 <strong>128 窗口局部 SWA KV</strong> 仍各自独立投影计算。</div>
+</div>
+{% endraw %}
+
+### 3.2 跨层复用模式（Full / Reindex / Reuse）、分层稀疏索引器与 890 B/tok 算账
+
+在单层共享潜向量之上，CSA2 在三个正交维度上叠加压缩：**序列维度**（Encoder 2:1 无重叠压缩）、**层维度**（Full / Reindex / Reuse 跨层共享 KV 与 Top-K 索引）、**数值精度维度**（FP4 E2M1 量化）。再加上 Decoder 中的 **分层稀疏索引器（Hierarchical Sparse Indexer）**，将长上下文的索引计算量锁死在常数上限：
+
+* **890 bytes/token 是怎么算出来的？** 全网 40 层仅 `L2, L8, L14, L20` 共 4 层存全局 Main KV。其中 Encoder 3 层压缩比为 2（等效 $3 \times 0.5 = 1.5$ 条目/token），Decoder 1 层压缩比为 1（等效 $1.0$ 条目/token），**平均每 token 仅存 2.5 个全局条目**；单条目 512d Main KV 经 FP4 E2M1 量化（含每 16 通道 1 个 E4M3 scale）仅占 $512 \times 0.5 + 32 = 288\text{ B}$，加上 RoPE 维与 128d Indexer K 后乘以 $2.5$，即得约 **890 bytes/token**。
+
+{% raw %}
+<div class="ds41-wrap">
+  <div class="ds41-title">
+    <strong>图 3b：CSA2 三种静态模式、Decoder 分层稀疏索引器与 FP4 KV 压缩</strong>
     <span class="ds41-badge">全局 KV = 890 bytes/token · 4K→1M Decode FLOPs 仅增 1/4</span>
   </div>
 
